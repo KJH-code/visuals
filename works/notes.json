@@ -46,5 +46,17 @@
   "bloom": {
     "ko": "별똥별이 떨어진 자리에서 꽃 한 송이가 핀다.",
     "en": "A falling star lands, and a flower comes up."
+  },
+  "sunbeam": {
+    "title": "Sunbeam",
+    "ko": "먹구름이 잠깐 갈라지고 햇빛 한 줄기가 들판에 닿는다. 빛이 번지는 자리마다 꽃이 핀다.",
+    "en": "Storm clouds part for a moment and one shaft of sunlight reaches the field. Flowers open wherever it spreads.",
+    "scrub": [2, 14.5],
+    "capture": {
+      "seconds": 18,
+      "clicks": [],
+      "sweep": null,
+      "poster": 16
+    }
   }
 }
