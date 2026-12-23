@@ -5,10 +5,7 @@
   --dark:#050606; --plaster:#d7dad9;
   --light:#e9e8e4; --light-2:#8d9090;
   --ink:#131516; --ink-2:#535859;
-  --lux:0; --lux-ink:0;                                   /* 0 상영실(어두움) → 1 전시장(밝음). 스크롤이 바꾼다 */
-  --bg:color-mix(in oklab,var(--dark),var(--plaster) calc(var(--lux)*100%));
-  --fg:color-mix(in oklab,var(--light),var(--ink) calc(var(--lux-ink)*100%));
-  --fg-2:color-mix(in oklab,var(--light-2),var(--ink-2) calc(var(--lux-ink)*100%));
+  --bg:var(--dark); --fg:var(--light); --fg-2:var(--light-2);      /* 상영실 */
   --gut:clamp(18px,2.4vw,44px);
   --bar:60px;
   --panel-w:min(68vw,calc((100svh - 240px)*16/9));
@@ -16,9 +13,11 @@
   --gap:clamp(28px,5vw,96px);
   --sans:"Libre Franklin","Pretendard Variable",Pretendard,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
 }
+html.lit,.wall,.foot{--bg:var(--plaster); --fg:var(--ink); --fg-2:var(--ink-2)}      /* 전시장 */
 *{box-sizing:border-box}
-html{background:var(--dark);scrollbar-width:thin;scrollbar-color:#5d6262 transparent;-webkit-text-size-adjust:100%}
+html{background:var(--bg);scrollbar-width:thin;scrollbar-color:#5d6262 transparent;-webkit-text-size-adjust:100%}
 html.locked{overflow:hidden}
+html.locked body{padding-right:var(--sb,0)}
 body{margin:0;background:var(--bg);color:var(--fg);font:400 15px/1.55 var(--sans);-webkit-font-smoothing:antialiased;word-break:keep-all;overflow-x:clip}
 h1,h2,h3,p,figure{margin:0}
 a{color:inherit;text-decoration:none}
@@ -30,6 +29,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .bar{position:fixed;z-index:5;inset:0 0 auto;height:var(--bar);padding:0 var(--gut);display:flex;align-items:center;justify-content:space-between;pointer-events:none;color:var(--light)}
 .bar.over{background:var(--bg);color:var(--fg)}
 .bar.away:not(:focus-within){transform:translateY(-101%)}      /* 전시장에서는 내려갈 때 비켜 주고 올라갈 때 돌아온다 */
+.bar.cross{mix-blend-mode:difference;color:#fff}      /* 문이 지나갈 때: 어두운 데서는 밝게, 밝은 데서는 어둡게 */
 .bar>*{pointer-events:auto}
 .name{font-size:17px;font-weight:600;letter-spacing:-.02em;line-height:1;white-space:nowrap;transform-origin:0 0}
 .name a{display:block}
@@ -43,7 +43,8 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 /* ---------- 상영실 ---------- */
 .reel{position:relative;height:100svh}
 .stage{position:sticky;top:0;height:100svh;overflow:hidden}
-.hero{position:absolute;inset:0;display:block;color:var(--light)}
+.hero{position:absolute;inset:0;display:block;color:var(--light);pointer-events:none}   /* 링크는 화면 전체라, 보이는 그림만 눌리게 한다 */
+.hero .screen,.hero>.placard{pointer-events:auto}
 .hero .screen{position:absolute;inset:0;overflow:hidden;background:#000;will-change:transform,clip-path;transform-origin:50% 50%}
 .screen{display:block}
 .screen img,.screen video,.screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover;display:block}
@@ -56,7 +57,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .placard i{font-style:normal;color:var(--fg-2);max-width:44ch;text-wrap:balance}
 .placard small{font-size:13px;color:var(--fg-2)}
 .hero>.placard{position:absolute;right:var(--gut);bottom:max(26px,env(safe-area-inset-bottom));text-align:right;justify-items:end}
-.track{position:absolute;top:var(--panel-top);left:0;display:flex;gap:var(--gap);padding:0 var(--gut);will-change:transform}
+.track{position:absolute;top:var(--panel-top);left:0;display:flex;gap:var(--gap);padding:0 var(--gut);transform-origin:0 0;will-change:transform}
 .panel{flex:none;width:var(--panel-w);display:block}
 .panel .screen{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000}
 .panel .screen>*{inset:0 -5%;width:110%;transform:translateX(calc(var(--drift,0)*4%))}
@@ -66,8 +67,15 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .panel video{transition:opacity .38s}
 .panel video.dip,.work.playing video.dip{opacity:0}          /* 되풀이되는 순간을 짧은 어둠으로 잇는다 */
 
+/* ---------- 문 ---------- */
+.door{position:absolute;left:0;top:0;visibility:hidden;transform-origin:0 0;pointer-events:none;--o:0;--k:0}
+.door::before{content:"";position:absolute;left:-190%;right:-190%;top:-45%;bottom:-45%;background:radial-gradient(closest-side,rgb(226 230 229/.42),rgb(215 218 217/.13) 48%,transparent);opacity:calc(var(--o)*(1 - var(--k)))}
+.door::after{content:"";position:absolute;top:100%;left:-70%;width:240%;height:34%;transform-origin:29.17% 0;transform:scaleX(var(--o));background:linear-gradient(rgb(226 230 229/.5),transparent);clip-path:polygon(29.17% 0,70.83% 0,100% 100%,0 100%);filter:blur(5px);opacity:calc(1 - var(--k))}
+
 /* ---------- 전시장 ---------- */
-.wall{padding:clamp(110px,17vh,200px) var(--gut) 0}
+.wall,.foot{background:var(--bg);color:var(--fg)}
+.hall{overflow-anchor:none}
+.wall{position:relative;top:0;left:0;transform-origin:0 0;padding:clamp(110px,17vh,200px) var(--gut) 0}
 .walltext{max-width:25em;font-size:clamp(20px,2.05vw,30px);line-height:1.42;letter-spacing:-.018em;font-weight:500;text-wrap:pretty}
 .hang{margin-top:clamp(72px,12vh,140px);display:grid;gap:clamp(64px,11vh,128px)}
 .row{display:grid;gap:clamp(28px,4.4vw,84px);align-items:center}   /* 크기가 다른 작품은 가운데 높이를 맞춰 건다 */
@@ -117,6 +125,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .still .hero::before{content:"AI can do art too.";content:"AI can do art too." / "";position:absolute;z-index:1;top:var(--bar);left:var(--gut);font-size:11.8vw;font-weight:600;letter-spacing:-.02em;line-height:1;white-space:nowrap}
 .still .bar:not(.over) .name{visibility:hidden}
 .still .track{position:static;overflow-x:auto;padding-block:70px 30px;scroll-snap-type:x proximity}
+.still .door{display:none}
 .still .panel--hero{display:none}
 .still .panel{scroll-snap-align:center}
 html:not(.js) .track,html:not(.js) .lang{display:none}
