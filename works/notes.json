@@ -3,7 +3,7 @@
     "ko": "밤의 도시가 내다보이는 창. 세 번 누르면 깨진다.",
     "en": "A window over the city at night. Tap it three times and it breaks.",
     "line": "It broke. The night did not notice.",
-    "scrub": 2.6,
+    "scrub": [2.6, 12],
     "capture": {
       "seconds": 20,
       "sweep": [

@@ -110,22 +110,26 @@ function measure() {
   const W = stage.clientWidth, H = stage.clientHeight;
   const a = panels[0].s, r = { x: panels[0].el.offsetLeft, y: track.offsetTop, w: a.offsetWidth, h: a.offsetHeight };
   const dist = Math.max(0, track.scrollWidth - W);
-  const hold = H * .06, shrink = H * 1.15, rest = H * .18;
-  reel.style.height = `${H + hold + shrink + dist + rest}px`;
+  // 대표작: 화면을 채운 채 영상이 감기는 구간(watch) → 작아지는 구간(shrink) → 옆으로 지나가는 구간(dist)
+  const hold = H * .06, watch = heroClip ? H * 2.2 : 0, shrink = H * 1.15, rest = H * .18;
+  reel.style.height = `${H + hold + watch + shrink + dist + rest}px`;
   // 큰 제목: 화면 폭을 꽉 채우는 배율
   name.style.transform = 'none';
   const nw = name.offsetWidth, gut = name.offsetLeft, big = (W - gut * 2) / nw;
-  G = { W, H, r, dist, hold, shrink, big, gut, ny: name.offsetTop, s1: Math.max(r.w / W, r.h / H), top: reel.offsetTop };
+  G = { W, H, r, dist, hold, watch, shrink, big, gut, ny: name.offsetTop, s1: Math.max(r.w / W, r.h / H), top: reel.offsetTop };
   render(true);
 }
 
-let cur = -1, scrubFrom = null, seekTo = null;
+const [scrubMin, scrubMax] = [].concat(first?.scrub ?? []);
+let cur = -1, was = 0, scrubFrom = null, seekTo = null;
 function render(force) {
   if (!G) return;
-  const goal = clamp(scrollY - G.top, 0, G.hold + G.shrink + G.dist + G.H);
-  cur = cur < 0 || force ? goal : mix(cur, goal, .16); if (Math.abs(cur - goal) < .3) cur = goal;
+  const goal = clamp(scrollY - G.top, 0, G.hold + G.watch + G.shrink + G.dist + G.H);
+  const now = performance.now(), dt = Math.min(now - was, 100); was = now;      // 주사율이 높은 화면에서도 따라가는 빠르기가 같다
+  cur = cur < 0 || force ? goal : mix(cur, goal, 1 - Math.exp(-dt / 130)); if (Math.abs(cur - goal) < .3) cur = goal;
 
-  const p = clamp((cur - G.hold) / G.shrink), k = ease(p), x = -clamp(cur - G.hold - G.shrink, 0, G.dist);
+  const run = cur - G.hold, w = G.watch ? clamp(run / G.watch) : 1;
+  const p = clamp((run - G.watch) / G.shrink), k = ease(p), x = -clamp(run - G.watch - G.shrink, 0, G.dist);
   const inReel = scrollY < reel.offsetHeight;
 
   // 대표작: 전체 화면 → 첫 번째 칸
@@ -134,30 +138,31 @@ function render(force) {
   screen_.style.transform = `translate3d(${cx - G.W / 2}px,${cy - G.H / 2}px,0) scale(${s})`;
   screen_.style.clipPath = `inset(${iy}px ${ix}px)`;
   G.now = { s, cx, cy };
-  heroCard.style.opacity = 1 - clamp(p * 5);
+  heroCard.style.opacity = 1 - clamp(run / (G.H * .24));
   track.style.transform = `translate3d(${x}px,0,0)`;
   track.style.opacity = clamp((p - .55) / .4);
   track.style.pointerEvents = p > .9 ? '' : 'none';
 
-  // 제목: 화면 폭 가득 → 위 띠의 이름 자리
-  const nk = ease(p / .72), ns = mix(G.big, 1, nk);
+  // 제목: 화면 폭 가득 → 위 띠의 이름 자리. 영상이 감기는 동안 먼저 물러나서 작품을 가리지 않는다
+  const nk = ease(G.watch ? (w - .14) / .4 : p / .72), ns = mix(G.big, 1, nk);
   name.style.transform = nk < 1 ? `translate(0,${mix(G.H * .015 + 60 - G.ny, 0, nk)}px) scale(${ns})` : 'none';
   name.style.pointerEvents = nk < 1 ? 'none' : '';      // 큰 제목이 작품을 가리키는 손을 막지 않게
 
   // 살아 있는 작품 → 같은 순간의 영상으로 갈아타고, 스크롤이 시간을 감는다
   if (heroClip) {
-    const scrubbing = p > .004;
-    if (scrubbing && scrubFrom === null && heroClip.duration) scrubFrom = clamp(live?.elapsed || 1, 1, first.scrub ?? heroClip.duration * .62);
+    const scrubbing = run > 4;
+    if (scrubbing && scrubFrom === null && heroClip.duration) scrubFrom = clamp(live?.elapsed || 1, 1, scrubMin ?? heroClip.duration * .4);
     if (!scrubbing) { scrubFrom = null; heroClip.style.opacity = 0; pause(heroClip); }
     else if (scrubFrom !== null) {
-      heroClip.style.opacity = clamp(p / .1);
+      heroClip.style.opacity = clamp(run / 100);
       const seen = inReel && cx + G.r.w / 2 > 0;
-      if (p < 1) { pause(heroClip); seekTo = mix(scrubFrom, heroClip.duration * .985, p); }
+      const end = heroClip.duration * .985, to = Math.min(scrubMax ?? heroClip.duration * .8, end);
+      if (p < 1) { pause(heroClip); seekTo = p > 0 ? mix(to, Math.min(to + 3, end), p) : mix(scrubFrom, to, w); }
       else { seekTo = null; if (seen && !viewerOpen) play(heroClip); else pause(heroClip); }
     }
     if (seekTo !== null && !heroClip.seeking && Math.abs(heroClip.currentTime - seekTo) > .03) heroClip.currentTime = seekTo;
   }
-  live?.setPaused(viewerOpen || document.hidden || !inReel || (heroClip ? p > .16 : p >= 1 && x < -G.r.w - G.r.x));
+  live?.setPaused(viewerOpen || document.hidden || !inReel || (heroClip ? run > 160 : p >= 1 && x < -G.r.w - G.r.x));
 
   // 옆으로 지나가는 작품들: 화면에 들어오면 재생, 그림은 칸보다 조금 느리게
   for (let i = 1; i < panels.length; i++) {
@@ -167,7 +172,7 @@ function render(force) {
   }
 
   // 불이 켜진다
-  lights(G.H); bar.classList.toggle('over', nk === 1);
+  lights(G.H); bar.classList.toggle('over', p > .72);
 }
 function lights(H) {
   const k = ease((.98 - wall.getBoundingClientRect().top / H) / .62);
@@ -224,7 +229,7 @@ function screenOf(id) {   // 그 작품이 지금 화면 어디에 보이는지
   for (const e of el) {
     const s = e === hero || e.classList.contains('panel--hero') ? screen_ : $('.screen', e), r = s.getBoundingClientRect();
     if (s === screen_ && G) {     // clip-path 로 잘린 만큼 뺀 실제 사각형
-      const k = ease(clamp((cur - G.hold) / G.shrink)), w = mix(G.W, G.r.w, k), h = mix(G.H, G.r.h, k), b = stage.getBoundingClientRect().top;
+      const k = ease(clamp((cur - G.hold - G.watch) / G.shrink)), w = mix(G.W, G.r.w, k), h = mix(G.H, G.r.h, k), b = stage.getBoundingClientRect().top;
       const q = { left: G.now.cx - w / 2, top: b + G.now.cy - h / 2, width: w, height: h };
       if (q.left < innerWidth && q.left + w > 0 && q.top < innerHeight && q.top + h > 0) return q;
     } else if (r.width && r.left < innerWidth && r.right > 0 && r.top < innerHeight && r.bottom > 0) return r;
