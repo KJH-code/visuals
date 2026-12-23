@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>unfolds</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #030406; overflow: hidden; }
+  body { cursor: default; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #words {
+    position: fixed; left: 0; right: 0; bottom: 10.5vh;
+    text-align: center; pointer-events: none; user-select: none;
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    font-size: clamp(10px, 0.95vw, 13px);
+    letter-spacing: 0.5em; padding-left: 0.5em; /* optical centre with tracking */
+    text-transform: uppercase; font-weight: 400;
+    color: rgb(226, 216, 200);
+    opacity: 0; will-change: opacity, transform;
+  }
+  #fallback { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    color: #8a8478; font: 13px Georgia, serif; letter-spacing: 0.3em; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="words">everything that falls, unfolds</div>
+<div id="fallback">this piece needs webgl</div>
+<script>
+(() => {
+'use strict';
+
+/* ---------- parameters from the URL (deterministic frames) ---------- */
+const Q = new URLSearchParams(location.search);
+const FROZEN = Q.has('t') ? Math.max(0, parseFloat(Q.get('t')) || 0) : null;
+const FAKE_M = (Q.has('mx') || Q.has('my'))
+  ? [parseFloat(Q.get('mx') ?? '0.5'), parseFloat(Q.get('my') ?? '0.5')] : null;
+
+/* ---------- context ---------- */
+const canvas = document.getElementById('c');
+const attrs = { antialias: false, alpha: false, depth: false, stencil: false,
+  premultipliedAlpha: false, preserveDrawingBuffer: FROZEN !== null, powerPreference: 'high-performance' };
+let gl = canvas.getContext('webgl2', attrs);
+const isGL2 = !!gl;
+if (!gl) gl = canvas.getContext('webgl', attrs) || canvas.getContext('experimental-webgl', attrs);
+if (!gl) { document.getElementById('fallback').style.display = 'flex'; return; }
+
+/* HDR render targets where possible, RGBA8 with headroom scaling otherwise */
+let TEX_INTERNAL = gl.RGBA, TEX_TYPE = gl.UNSIGNED_BYTE, ENC = 0.25;
+(function pickFormat() {
+  if (isGL2) {
+    if (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')) {
+      TEX_INTERNAL = gl.RGBA16F; TEX_TYPE = gl.HALF_FLOAT; ENC = 1.0;
+    }
+  } else {
+    const hf = gl.getExtension('OES_texture_half_float');
+    const hfl = gl.getExtension('OES_texture_half_float_linear');
+    gl.getExtension('EXT_color_buffer_half_float');
+    if (hf && hfl) { TEX_INTERNAL = gl.RGBA; TEX_TYPE = hf.HALF_FLOAT_OES; ENC = 1.0; }
+  }
+})();
+
+/* ---------- shaders (GLSL ES 1.00: runs on WebGL1 and WebGL2) ---------- */
+const VS = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }`;
+
+const HEAD = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec2 vUv;
+`;
+
+const SCENE_FS = HEAD + `
+uniform vec2  uRes;
+uniform float uTime;
+uniform sampler2D uNoise;
+uniform vec4  uShape;     // head y, ring radius, warp amount, stem amount
+uniform vec4  uMouse;     // position (scene space), velocity
+uniform float uMouseAmt;
+uniform float uLight;
+uniform float uEnc;
+uniform sampler2D uMap;   // fluid: xy = advected offset, z = how stirred/dissipated
+uniform float uSimOn;
+
+const mat2 ROT = mat2(0.80, 0.60, -0.60, 0.80);
+
+// 3D value noise from one texture tap (G channel = R shifted by (37,17))
+float n3(vec3 x){
+  vec3 p = floor(x); vec3 f = fract(x);
+  f = f*f*f*(f*(f*6.0-15.0)+10.0);
+  vec2 uv = mod(p.xy + vec2(37.0,17.0)*p.z, 256.0) + f.xy;
+  vec2 rg = texture2D(uNoise, (uv+0.5)/256.0).xy;
+  return mix(rg.x, rg.y, f.z);
+}
+float fbm3(vec3 p){
+  float s = 0.0, a = 0.5;
+  for (int i=0;i<3;i++){ s += a*n3(p); p.xy = ROT*p.xy*2.03; p.z *= 1.6; a *= 0.5; }
+  return s/0.875;
+}
+float fbm5(vec3 p){
+  float s = 0.0, a = 0.5;
+  for (int i=0;i<5;i++){ s += a*n3(p); p.xy = ROT*p.xy*2.03; p.z *= 1.6; a *= 0.5; }
+  return s/0.96875;
+}
+
+// The ink body before detail: a vortex ring seen slightly from above,
+// the thin veil it drags, and the trail it left on the way down.
+float shapeD(vec2 q){
+  vec2 c = q - vec2(0.0, uShape.x);
+  float R = uShape.y;
+  float tilt = 0.46;
+  float rr = length(vec2(c.x, c.y/tilt));
+  float g  = length(vec2(c.x, c.y/(tilt*tilt))) / max(rr, 1e-4);
+  float dist = (rr - R) / max(g, 1.0);
+  float tub = 0.017 + R*0.26;
+  float ring = exp(-dist*dist/(tub*tub));
+  // the ring breaks into slow lobes around its circumference
+  float th = atan(c.y/tilt, c.x);
+  float lobes = n3(vec3(cos(th)*1.6 + 3.0, sin(th)*1.6 + 5.0, uTime*0.03));
+  ring *= mix(1.0, 0.25 + 1.5*lobes, smoothstep(0.03, 0.12, R));
+  ring *= 0.8 + 0.3*smoothstep(0.0, -2.0*tub, -c.y);
+
+  vec2 dc = vec2(c.x/(R + tub*1.2), (c.y - tub*0.2)/(R*0.9 + tub*1.5));
+  float veil = (1.0 - smoothstep(0.45, 1.05, length(dc))) * smoothstep(-0.25, 0.55, dc.y) * 0.42;
+
+  float sy = c.y;
+  float sw = 0.005 + 0.026*exp(-max(sy,0.0)*8.0)*(R*3.0 + 0.3);
+  float stem = exp(-c.x*c.x/(sw*sw)) * smoothstep(0.0, 0.07, sy)
+             * (0.15 + 0.85*exp(-sy*3.2)) * uShape.w;
+  return ring + veil + stem;
+}
+
+void main(){
+  vec2 frag = vUv*uRes;
+  vec2 p = (frag - 0.5*uRes)/uRes.y;
+  float T = uTime;
+
+  /* the water has been moved by the hand: follow the simulated flow back to where this ink came from */
+  vec2 md = p - uMouse.xy;
+  vec4 flow = texture2D(uMap, vUv) * uSimOn;
+  vec2 pp = p + flow.xy;
+  float stir = clamp(flow.z, 0.0, 1.0);
+
+  /* two-level domain warp, evolving through the third noise axis */
+  float W = uShape.z;
+  vec3 wp = vec3(pp*1.6, T*0.028);
+  vec2 w1 = vec2(fbm3(wp), fbm3(wp + vec3(5.2,1.3,2.8))) - 0.5;
+  vec3 wp2 = vec3(pp*3.3 + w1*2.2, T*0.045 + 7.0);
+  vec2 w2 = vec2(fbm3(wp2 + vec3(1.7,9.2,0.0)), fbm3(wp2 + vec3(8.3,2.8,0.0))) - 0.5;
+  vec2 q = pp + W*(w1*vec2(0.36,0.28) + w2*0.065);
+  // stirred water breaks the stretched ink into finer turbulent wisps
+  q += stir*(w2*0.10 + (vec2(n3(vec3(pp*22.0, T*0.6)), n3(vec3(pp*22.0 + 9.0, T*0.6))) - 0.5)*0.025);
+
+  float base = shapeD(q);
+  float det  = fbm5(vec3(q*6.5 + w2*0.6, T*0.035 + 2.0));
+  float rid  = 1.0 - abs(2.0*fbm3(vec3(q*vec2(10.0, 16.0) + w2*2.0, T*0.05 + 11.0)) - 1.0);
+  float rid2 = 1.0 - abs(2.0*n3(vec3(q*vec2(26.0, 38.0) + w1*4.0, T*0.07 + 19.0)) - 1.0);
+  float fil  = rid*rid*rid*rid * (0.6 + 0.6*rid2*rid2);
+  fil = mix(fil, 0.25*det, stir*0.7); // dilute filaments into haze rather than sharp layers
+  // translucent body, with ink gathered into sheets and filaments
+  float D = base * (0.10 + 0.55*det*det + 1.7*fil*(0.4 + det));
+  // the trail keeps a continuous, softly varying body so it never beads
+  vec2 sc = q - vec2(0.0, uShape.x);
+  float trail = exp(-sc.x*sc.x/0.00006) * smoothstep(0.02, 0.12, sc.y) * exp(-max(sc.y,0.0)*2.0) * uShape.w;
+  D += trail * (0.25 + 0.35*det);
+  D = max(D - 0.025, 0.0) * 2.4;
+  // stirred ink dilutes: the body thins first, the filaments linger as wisps
+  D *= 1.0 - 0.85*smoothstep(0.0, 0.8, stir)*(1.0 - 0.4*fil);
+
+  float cm = smoothstep(0.50, 0.70, fbm3(vec3(q*2.1 + vec2(3.0,1.0), T*0.018 + 4.0)));
+  float carm = D*cm*0.75;
+  float indi = D - carm;
+
+  /* key light: a soft shaft from upper left */
+  vec2 S = vec2(-0.58, 0.86);
+  vec2 axis = normalize(vec2(0.56, -0.83));
+  vec2 sp = p - S;
+  float along = max(dot(sp, axis), 0.0);
+  float perp  = dot(sp, vec2(-axis.y, axis.x));
+  float wdt = 0.09 + along*0.40;
+  float cone = exp(-perp*perp/(wdt*wdt)) * smoothstep(0.0, 0.35, along) / (1.0 + along*along*0.9);
+  vec3 keyCol = vec3(1.0, 0.84, 0.66);
+  float key = (0.12 + 1.15*cone) * uLight;
+
+  /* self shadowing toward the light (shape only, re-using the warp) */
+  vec2 Ld = -axis;
+  float s1 = shapeD(q + Ld*0.035);
+  float s2 = shapeD(q + Ld*0.085);
+  float s3 = shapeD(q + Ld*0.16);
+  float shade = (s1*0.7 + s2*0.9 + s3*0.8) * (0.45 + 1.0*det) * 1.9;
+
+  float mlight = uMouseAmt * exp(-dot(md,md)/0.02) * 0.22;
+  vec3 sigI = vec3(1.55, 1.25, 0.70);
+  vec3 sigC = vec3(0.55, 1.60, 1.35);
+  vec3 Lin = keyCol*key*exp(-shade*sigI*0.75) + keyCol*mlight;
+
+  vec3 ext = indi*sigI + carm*sigC;
+  float dens = indi + carm;
+  // muted pigment colours: indigo and carmine, never pure
+  vec3 alb = (indi*vec3(0.40, 0.45, 0.70) + carm*vec3(0.74, 0.30, 0.34)) / max(dens, 1e-4);
+  // thin ink stays translucent (fades into the water), dense ink deepens
+  float body = 1.0 - exp(-dens*dens*1.3);
+  vec3 scatter = Lin * alb * body * exp(-ext*0.6) * 1.2;
+
+  /* forward scattered lining on the light-facing side, only where filaments catch it */
+  float lining = max(base - s1, 0.0) * fil * det * exp(-shade*0.6) * 1.1;
+  scatter += keyCol*key * lining * mix(vec3(1.0), alb, 0.6);
+
+  /* the water: near black, a faint shaft of suspended light */
+  float streak = fbm3(vec3(perp*7.0, along*1.4 - T*0.018, T*0.025 + 3.0));
+  float haze = cone * (0.45 + 0.7*streak);
+  vec3 bg = vec3(0.0011, 0.0015, 0.0026)*(1.1 - p.y*0.5)
+          + vec3(0.85, 0.82, 0.78)*haze*0.016*uLight
+          + keyCol*mlight*0.06;
+
+  vec3 col = bg*exp(-ext*1.4) + scatter;
+  gl_FragColor = vec4(col*uEnc, 1.0);
+}`;
+
+const DOWN_FS = HEAD + `
+uniform sampler2D uSrc; uniform vec2 uTexel;
+void main(){
+  vec2 o = uTexel;
+  vec3 c = texture2D(uSrc, vUv + vec2(-o.x,-o.y)).rgb + texture2D(uSrc, vUv + vec2(o.x,-o.y)).rgb
+         + texture2D(uSrc, vUv + vec2(-o.x, o.y)).rgb + texture2D(uSrc, vUv + vec2(o.x, o.y)).rgb;
+  gl_FragColor = vec4(c*0.25, 1.0);
+}`;
+
+const BLUR_FS = HEAD + `
+uniform sampler2D uSrc; uniform vec2 uDir;
+void main(){
+  vec3 c = texture2D(uSrc, vUv).rgb*0.2270270;
+  c += texture2D(uSrc, vUv + uDir*1.3846154).rgb*0.3162162;
+  c += texture2D(uSrc, vUv - uDir*1.3846154).rgb*0.3162162;
+  c += texture2D(uSrc, vUv + uDir*3.2307692).rgb*0.0702703;
+  c += texture2D(uSrc, vUv - uDir*3.2307692).rgb*0.0702703;
+  gl_FragColor = vec4(c, 1.0);
+}`;
+
+const COMP_FS = HEAD + `
+uniform sampler2D uScene, uB1, uB2, uB3;
+uniform vec2  uRes;
+uniform float uEnc, uTime, uExposure, uFocusY, uAspect;
+
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+float hash(vec2 p){ p = fract(p*vec2(443.897, 441.423)); p += dot(p, p.yx+19.19); return fract((p.x+p.y)*p.x); }
+
+void main(){
+  vec2 uv = vUv;
+  vec2 d = uv - 0.5;
+  vec2 da = d*vec2(uAspect, 1.0);
+  float r2 = dot(da, da);
+  vec2 ca = d*r2*0.0045;
+  vec3 col = vec3(texture2D(uScene, uv + ca).r, texture2D(uScene, uv).g, texture2D(uScene, uv - ca).b) / uEnc;
+  vec3 b1 = texture2D(uB1, uv).rgb/uEnc;
+  vec3 b2 = texture2D(uB2, uv).rgb/uEnc;
+  vec3 b3 = texture2D(uB3, uv).rgb/uEnc;
+
+  /* focus falloff: sharp around the bloom, softer toward the top of the trail and the corners */
+  float dof = max(smoothstep(0.24, 0.55, abs(uv.y - uFocusY)), smoothstep(0.42, 0.80, sqrt(r2)));
+  col = mix(col, mix(b1, b2, dof*0.5), dof*0.7);
+
+  /* bloom / veiling glare */
+  col += b1*0.06 + b2*0.10 + b3*0.16;
+
+  col *= uExposure;
+  col *= 1.0 - 0.55*smoothstep(0.25, 1.0, sqrt(r2)*1.25);
+
+  col = aces(col);
+  col = pow(col, vec3(1.0/2.2));
+
+  float g = hash(uv*uRes + fract(uTime*7.31)*vec2(97.0, 57.0)) + hash(uv*uRes*1.37 + fract(uTime*3.17)*vec2(31.0, 73.0)) - 1.0;
+  col += g*0.022;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.error(gl.getShaderInfoLog(s)); throw new Error('shader'); }
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(p)); throw new Error('link'); }
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
+  return { p, u };
+}
+/* ---------- fluid simulation (stable fluids at low resolution) ----------
+   velocity is in scene units per second; scene units: screen height = 1 */
+const SIM_HEAD = HEAD + `
+uniform vec2 uTexel;     // 1 / sim resolution
+uniform float uDx;       // grid spacing in scene units
+uniform float uDt;
+`;
+const SPLAT_FS = SIM_HEAD + `
+uniform sampler2D uVel; uniform vec2 uAspectV; uniform vec4 uMouse; uniform float uAmt;
+void main(){
+  vec2 p = (vUv - 0.5)*uAspectV;
+  vec2 v = texture2D(uVel, vUv).xy;
+  vec2 d = p - uMouse.xy;
+  float g = exp(-dot(d,d)/0.0032);
+  // the hand drags the water it touches toward its own velocity
+  v = mix(v, uMouse.zw, g*uAmt*clamp(uDt*12.0, 0.0, 1.0));
+  gl_FragColor = vec4(v, 0.0, 1.0);
+}`;
+const ADVECT_FS = SIM_HEAD + `
+uniform sampler2D uVel, uSrc; uniform vec2 uInvAspect; uniform float uDecay;
+void main(){
+  vec2 v = texture2D(uVel, vUv).xy;
+  gl_FragColor = texture2D(uSrc, vUv - v*uDt*uInvAspect)*uDecay;
+}`;
+const CURL_FS = SIM_HEAD + `
+uniform sampler2D uVel;
+void main(){
+  float L = texture2D(uVel, vUv - vec2(uTexel.x, 0.0)).y;
+  float R = texture2D(uVel, vUv + vec2(uTexel.x, 0.0)).y;
+  float B = texture2D(uVel, vUv - vec2(0.0, uTexel.y)).x;
+  float T = texture2D(uVel, vUv + vec2(0.0, uTexel.y)).x;
+  gl_FragColor = vec4(0.5*((R - L) - (T - B))/uDx, 0.0, 0.0, 1.0);
+}`;
+const VORT_FS = SIM_HEAD + `
+uniform sampler2D uVel, uCurl; uniform float uEps;
+void main(){
+  float L = abs(texture2D(uCurl, vUv - vec2(uTexel.x, 0.0)).x);
+  float R = abs(texture2D(uCurl, vUv + vec2(uTexel.x, 0.0)).x);
+  float B = abs(texture2D(uCurl, vUv - vec2(0.0, uTexel.y)).x);
+  float T = abs(texture2D(uCurl, vUv + vec2(0.0, uTexel.y)).x);
+  float C = texture2D(uCurl, vUv).x;
+  vec2 f = 0.5*vec2(T - B, R - L);
+  f /= length(f) + 1e-4;
+  f *= uEps*C; f.y = -f.y;
+  vec2 v = texture2D(uVel, vUv).xy + f*uDt;
+  gl_FragColor = vec4(clamp(v, -3.0, 3.0), 0.0, 1.0);
+}`;
+const DIV_FS = SIM_HEAD + `
+uniform sampler2D uVel;
+void main(){
+  float L = texture2D(uVel, vUv - vec2(uTexel.x, 0.0)).x;
+  float R = texture2D(uVel, vUv + vec2(uTexel.x, 0.0)).x;
+  float B = texture2D(uVel, vUv - vec2(0.0, uTexel.y)).y;
+  float T = texture2D(uVel, vUv + vec2(0.0, uTexel.y)).y;
+  gl_FragColor = vec4(0.5*((R - L) + (T - B))/uDx, 0.0, 0.0, 1.0);
+}`;
+const JACOBI_FS = SIM_HEAD + `
+uniform sampler2D uP, uDiv;
+void main(){
+  float L = texture2D(uP, vUv - vec2(uTexel.x, 0.0)).x;
+  float R = texture2D(uP, vUv + vec2(uTexel.x, 0.0)).x;
+  float B = texture2D(uP, vUv - vec2(0.0, uTexel.y)).x;
+  float T = texture2D(uP, vUv + vec2(0.0, uTexel.y)).x;
+  float d = texture2D(uDiv, vUv).x;
+  gl_FragColor = vec4((L + R + B + T - d*uDx*uDx)*0.25, 0.0, 0.0, 1.0);
+}`;
+const GRAD_FS = SIM_HEAD + `
+uniform sampler2D uP, uVel;
+void main(){
+  float L = texture2D(uP, vUv - vec2(uTexel.x, 0.0)).x;
+  float R = texture2D(uP, vUv + vec2(uTexel.x, 0.0)).x;
+  float B = texture2D(uP, vUv - vec2(0.0, uTexel.y)).x;
+  float T = texture2D(uP, vUv + vec2(0.0, uTexel.y)).x;
+  vec2 v = texture2D(uVel, vUv).xy - 0.5*vec2(R - L, T - B)/uDx;
+  gl_FragColor = vec4(v, 0.0, 1.0);
+}`;
+const SCALE_FS = HEAD + `
+uniform sampler2D uSrc; uniform float uK;
+void main(){ gl_FragColor = texture2D(uSrc, vUv)*uK; }`;
+// Carries the ink: an offset map (where each point's ink came from) plus a
+// "stirred" amount that makes ink dilute and slowly recover.
+const MAP_FS = SIM_HEAD + `
+uniform sampler2D uVel, uMap; uniform vec2 uInvAspect, uAspectV; uniform vec4 uMouse; uniform float uAmt;
+void main(){
+  vec2 p = (vUv - 0.5)*uAspectV;
+  vec2 v = texture2D(uVel, vUv).xy;
+  // a moving hand also parts the gas around it
+  vec2 d = p - uMouse.xy;
+  float g = exp(-dot(d,d)/0.010);
+  v += d/(length(d) + 0.025) * g * min(length(uMouse.zw), 1.5) * 0.32 * uAmt;
+  vec4 m = texture2D(uMap, vUv - v*uDt*uInvAspect);
+  vec2 O = (m.xy - v*uDt) * exp(-uDt*0.07);
+  float L = length(O);
+  if (L > 0.45) O *= 0.45/L;
+  float S = m.z*exp(-uDt*0.10) + min(length(v), 1.5)*uDt*1.8;
+  gl_FragColor = vec4(O, min(S, 1.0), 1.0);
+}`;
+
+const P = { scene: program(SCENE_FS), down: program(DOWN_FS), blur: program(BLUR_FS), comp: program(COMP_FS),
+  splat: program(SPLAT_FS), advect: program(ADVECT_FS), curl: program(CURL_FS), vort: program(VORT_FS),
+  div: program(DIV_FS), jacobi: program(JACOBI_FS), grad: program(GRAD_FS), scale: program(SCALE_FS),
+  map: program(MAP_FS) };
+
+const vb = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+/* ---------- noise texture (seeded, so every run is the same piece) ---------- */
+const noiseTex = (() => {
+  let s = 0x9e3779b9 ^ 20261204;
+  const rnd = () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const N = 256, r = new Uint8Array(N * N), data = new Uint8Array(N * N * 4);
+  for (let i = 0; i < N * N; i++) r[i] = Math.floor(rnd() * 256);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = (y * N + x) * 4;
+    data[i] = r[y * N + x];
+    data[i + 1] = r[((y + 17) & 255) * N + ((x + 37) & 255)];
+    data[i + 2] = Math.floor(rnd() * 256); data[i + 3] = 255;
+  }
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  return t;
+})();
+
+/* ---------- render targets ---------- */
+function target(w, h) {
+  w = Math.max(1, w | 0); h = Math.max(1, h | 0);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, TEX_INTERNAL, w, h, 0, gl.RGBA, TEX_TYPE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && TEX_TYPE !== gl.UNSIGNED_BYTE) {
+    // half float not renderable after all: fall back to 8-bit with headroom
+    TEX_INTERNAL = gl.RGBA; TEX_TYPE = gl.UNSIGNED_BYTE; ENC = 0.25;
+    gl.deleteFramebuffer(fb); gl.deleteTexture(tex);
+    return target(w, h);
+  }
+  return { tex, fb, w, h };
+}
+function freeTarget(t) { if (t) { gl.deleteFramebuffer(t.fb); gl.deleteTexture(t.tex); } }
+
+let W = 1, H = 1, cssW = 1, cssH = 1, scale = 0.55;
+let RT = null;
+function buildTargets() {
+  if (RT) Object.values(RT).forEach(freeTarget);
+  const sw = Math.max(16, Math.round(W * scale)), sh = Math.max(16, Math.round(H * scale));
+  RT = {
+    scene: target(sw, sh),
+    a1: target(sw / 2, sh / 2), a2: target(sw / 2, sh / 2),
+    b1: target(sw / 4, sh / 4), b2: target(sw / 4, sh / 4),
+    c1: target(sw / 8, sh / 8), c2: target(sw / 8, sh / 8),
+  };
+  buildSim();
+}
+
+var SIM = null, simOn = false; // var: buildTargets() runs (via resize) before this line
+function buildSim() {
+  if (SIM) Object.values(SIM).forEach(v => { if (v && v.fb) freeTarget(v); });
+  simOn = TEX_TYPE !== gl.UNSIGNED_BYTE; // signed velocities need float targets
+  const sh = 128, sw = Math.max(32, Math.min(320, Math.round(sh * W / H)));
+  SIM = { v1: target(sw, sh), v2: target(sw, sh), m1: target(sw, sh), m2: target(sw, sh),
+    p1: target(sw, sh), p2: target(sw, sh), div: target(sw, sh), curl: target(sw, sh) };
+  // fresh still water
+  [SIM.v1, SIM.m1, SIM.p1].forEach(t => { gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); });
+}
+
+/* run one full-screen pass: textures in order of units, uniforms by array length */
+function pass(prog, dst, texs, unis) {
+  bindTarget(dst); gl.useProgram(prog.p);
+  let unit = 0;
+  for (const k in texs) { tex(unit, texs[k].tex); gl.uniform1i(prog.u[k], unit); unit++; }
+  for (const k in unis) {
+    const v = unis[k], loc = prog.u[k];
+    if (loc === undefined) continue;
+    if (typeof v === 'number') gl.uniform1f(loc, v);
+    else if (v.length === 2) gl.uniform2f(loc, v[0], v[1]);
+    else gl.uniform4f(loc, v[0], v[1], v[2], v[3]);
+  }
+  draw();
+}
+function simulate(dt, m, amt) {
+  if (!simOn) return;
+  const S = SIM, w = S.v1.w, h = S.v1.h, a = w / h;
+  const base = { uTexel: [1 / w, 1 / h], uDx: 1 / h, uDt: dt };
+  let t;
+  pass(P.splat, S.v2, { uVel: S.v1 }, { ...base, uAspectV: [a, 1], uMouse: m, uAmt: amt });
+  t = S.v1; S.v1 = S.v2; S.v2 = t;
+  pass(P.curl, S.curl, { uVel: S.v1 }, base);
+  pass(P.vort, S.v2, { uVel: S.v1, uCurl: S.curl }, { ...base, uEps: 0.13 });
+  t = S.v1; S.v1 = S.v2; S.v2 = t;
+  pass(P.div, S.div, { uVel: S.v1 }, base);
+  pass(P.scale, S.p2, { uSrc: S.p1 }, { uK: 0.8 });
+  t = S.p1; S.p1 = S.p2; S.p2 = t;
+  for (let i = 0; i < 20; i++) {
+    pass(P.jacobi, S.p2, { uP: S.p1, uDiv: S.div }, base);
+    t = S.p1; S.p1 = S.p2; S.p2 = t;
+  }
+  pass(P.grad, S.v2, { uP: S.p1, uVel: S.v1 }, base);
+  t = S.v1; S.v1 = S.v2; S.v2 = t;
+  pass(P.advect, S.v2, { uVel: S.v1, uSrc: S.v1 }, { ...base, uInvAspect: [1 / a, 1], uDecay: Math.exp(-0.85 * dt) });
+  t = S.v1; S.v1 = S.v2; S.v2 = t;
+  pass(P.map, S.m2, { uVel: S.v1, uMap: S.m1 }, { ...base, uInvAspect: [1 / a, 1], uAspectV: [a, 1], uMouse: m, uAmt: amt });
+  t = S.m1; S.m1 = S.m2; S.m2 = t;
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cssW = window.innerWidth; cssH = window.innerHeight;
+  const w = Math.round(cssW * dpr), h = Math.round(cssH * dpr);
+  if (w === W && h === H && RT) return;
+  W = w; H = h; canvas.width = W; canvas.height = H;
+  // keep the expensive scene pass near ~0.75 MPix
+  scale = Math.min(0.6, Math.sqrt(750000 / (W * H)));
+  buildTargets();
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------- motion helpers (all C2 or smoother) ---------- */
+const clamp01 = x => x < 0 ? 0 : x > 1 ? 1 : x;
+const smoother = x => { x = clamp01(x); return x * x * x * (x * (x * 6 - 15) + 10); };
+const ss = (a, b, t) => smoother((t - a) / (b - a));
+// front-loaded ease that keeps zero velocity and acceleration at both ends
+const settle = (a, b, t) => { const s = ss(a, b, t); return 1 - (1 - s) * (1 - s); };
+
+/* critically damped second-order follower */
+function follower(omega) { return { x: 0, y: 0, vx: 0, vy: 0, omega }; }
+function stepFollower(f, tx, ty, dt) {
+  const h = 1 / 240; let n = Math.max(1, Math.ceil(dt / h)); const hh = dt / n;
+  const w = f.omega, w2 = w * w;
+  while (n--) {
+    f.vx += (w2 * (tx - f.x) - 2 * w * f.vx) * hh;
+    f.vy += (w2 * (ty - f.y) - 2 * w * f.vy) * hh;
+    f.x += f.vx * hh; f.y += f.vy * hh;
+  }
+}
+// Two cascaded stages: a single critically damped stage still has an
+// acceleration jump when its target steps; the second stage removes it (G2).
+const mouseA = follower(4.2), mouse = follower(3.4);   // scene-space position, slow and weighty
+const presA = follower(2.4), presence = follower(2.0); // 0..1 how much the hand is in the water (.x only)
+// The water itself needs a quicker hand than the light: a faster cascade
+// (still two stages, so still G2) drives the fluid forces.
+const handA = follower(18), hand = follower(14);
+const touchA = follower(7), touching = follower(6);
+let pointerTarget = null, pointerActive = false, firstPointer = true, freshContact = true;
+const STIR = Q.has('stir');
+const STIR_T = STIR ? Math.min(20, Math.max(0, parseFloat(Q.get('stir')) || 3)) : 0;
+
+function toScene(px, py) { return [(px - 0.5 * cssW) / cssH, (0.5 * cssH - py) / cssH]; }
+function onPointer(e) {
+  const [x, y] = toScene(e.clientX, e.clientY);
+  if (STIR) return;
+  if (firstPointer) { mouseA.x = mouse.x = x; mouseA.y = mouse.y = y; firstPointer = false; }
+  // a new contact (re-entry, new touch) must not drag a streak across the water
+  if (freshContact) { handA.x = hand.x = x; handA.y = hand.y = y; handA.vx = handA.vy = hand.vx = hand.vy = 0; freshContact = false; }
+  pointerTarget = [x, y]; pointerActive = true;
+}
+const lose = () => { pointerActive = false; freshContact = true; };
+window.addEventListener('pointermove', onPointer, { passive: true });
+window.addEventListener('pointerdown', onPointer, { passive: true });
+window.addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') lose(); }, { passive: true });
+window.addEventListener('pointercancel', lose, { passive: true });
+document.addEventListener('pointerleave', lose);
+window.addEventListener('blur', lose);
+document.documentElement.addEventListener('mouseleave', lose);
+
+// ?stir=1 : a scripted hand sweeps through the bloom (for deterministic screenshots)
+let stirClock = 0;
+function stirPath(s) {
+  const u = smoother(s / 2.6);
+  return [-0.46 + 0.92 * u, 0.05 + 0.06 * Math.sin(s * 2.2)];
+}
+if (STIR) {
+  const [x, y] = stirPath(0);
+  mouseA.x = mouse.x = handA.x = hand.x = x; mouseA.y = mouse.y = handA.y = hand.y = y;
+  pointerTarget = [x, y]; pointerActive = true; presA.x = presence.x = touchA.x = touching.x = 1;
+}
+
+if (FAKE_M) {
+  const [x, y] = toScene(FAKE_M[0] * cssW, FAKE_M[1] * cssH);
+  mouseA.x = mouse.x = x; mouseA.y = mouse.y = y; pointerTarget = [x, y]; pointerActive = true;
+  presA.x = presence.x = 1;
+}
+
+/* ---------- timeline ---------- */
+function timeline(t) {
+  // idle breathing fades in under the reveal so the hand-off has no kink
+  const idle = ss(5, 15, t);
+  const fall = settle(0.0, 11.5, t);
+  return {
+    headY: 0.54 + (0.03 - 0.54) * fall
+      + idle * (0.014 * Math.sin(0.11 * t + 1.3) + 0.006 * Math.sin(0.23 * t + 0.4)),
+    radius: 0.012 + (0.20 - 0.012) * settle(1.4, 12.5, t)
+      + idle * (0.010 * Math.sin(0.15 * t + 2.1) + 0.004 * Math.sin(0.31 * t)),
+    warp: 0.22 + 0.78 * ss(0.8, 12.0, t) + idle * 0.06 * Math.sin(0.07 * t + 0.6),
+    stem: 0.75 - 0.45 * ss(3.0, 14.0, t),
+    light: ss(0.0, 3.4, t),
+    exposure: 1.55 + 0.2 * ss(3, 12, t),
+    words: ss(9.5, 13.5, t),
+  };
+}
+
+/* ---------- drawing ---------- */
+function bindTarget(t) {
+  if (t) { gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb); gl.viewport(0, 0, t.w, t.h); }
+  else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); }
+}
+function tex(unit, t) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); }
+function draw() { gl.drawArrays(gl.TRIANGLES, 0, 3); }
+function down(src, dst) {
+  bindTarget(dst); gl.useProgram(P.down.p); tex(0, src.tex);
+  gl.uniform1i(P.down.u.uSrc, 0); gl.uniform2f(P.down.u.uTexel, 1 / src.w, 1 / src.h); draw();
+}
+function blur(a, b) {
+  gl.useProgram(P.blur.p); gl.uniform1i(P.blur.u.uSrc, 0);
+  bindTarget(b); tex(0, a.tex); gl.uniform2f(P.blur.u.uDir, 1 / a.w, 0); draw();
+  bindTarget(a); tex(0, b.tex); gl.uniform2f(P.blur.u.uDir, 0, 1 / b.h); draw();
+}
+
+const words = document.getElementById('words');
+let lastWords = -1;
+
+// follow the pointer with critically damped smoothing, then move the water
+function stepHand(dt) {
+  if (pointerTarget && !FAKE_M) {
+    stepFollower(mouseA, pointerTarget[0], pointerTarget[1], dt);
+    stepFollower(mouse, mouseA.x, mouseA.y, dt);
+    stepFollower(handA, pointerTarget[0], pointerTarget[1], dt);
+    stepFollower(hand, handA.x, handA.y, dt);
+  }
+  if (!FAKE_M) {
+    stepFollower(presA, pointerActive ? 1 : 0, 0, dt);
+    stepFollower(presence, presA.x, 0, dt);
+    stepFollower(touchA, pointerActive ? 1 : 0, 0, dt);
+    stepFollower(touching, touchA.x, 0, dt);
+  }
+  let hx = hand.vx, hy = hand.vy; const hl = Math.hypot(hx, hy);
+  if (hl > 2.5) { hx *= 2.5 / hl; hy *= 2.5 / hl; }
+  const simDt = Math.min(Math.max(dt, 1 / 240), 1 / 30);
+  simulate(simDt, [hand.x, hand.y, hx, hy], clamp01(touching.x));
+}
+
+function render(t, dt) {
+  const tl = timeline(t);
+
+  if (STIR) {
+    // pre-roll the scripted hand at a fixed step so the frame is reproducible
+    while (stirClock < STIR_T) { stirClock += 1 / 60; pointerTarget = stirPath(stirClock); stepHand(1 / 60); }
+  } else stepHand(dt);
+  let vx = mouse.vx, vy = mouse.vy; const vl = Math.hypot(vx, vy);
+  if (vl > 1.2) { vx *= 1.2 / vl; vy *= 1.2 / vl; }
+  const amt = clamp01(presence.x) * tl.light;
+
+  // scene
+  bindTarget(RT.scene);
+  const s = P.scene;
+  gl.useProgram(s.p);
+  tex(0, noiseTex);
+  gl.uniform1i(s.u.uNoise, 0);
+  gl.uniform2f(s.u.uRes, RT.scene.w, RT.scene.h);
+  gl.uniform1f(s.u.uTime, t);
+  gl.uniform4f(s.u.uShape, tl.headY, tl.radius, tl.warp, tl.stem);
+  gl.uniform4f(s.u.uMouse, mouse.x, mouse.y, vx, vy);
+  gl.uniform1f(s.u.uMouseAmt, amt);
+  gl.uniform1f(s.u.uLight, tl.light);
+  gl.uniform1f(s.u.uEnc, ENC);
+  tex(1, SIM.m1.tex);
+  gl.uniform1i(s.u.uMap, 1);
+  gl.uniform1f(s.u.uSimOn, simOn ? 1 : 0);
+  draw();
+
+  // blur pyramid (bloom + focus falloff)
+  down(RT.scene, RT.a1); blur(RT.a1, RT.a2);
+  down(RT.a1, RT.b1);    blur(RT.b1, RT.b2);
+  down(RT.b1, RT.c1);    blur(RT.c1, RT.c2);
+
+  // composite
+  bindTarget(null);
+  const c = P.comp;
+  gl.useProgram(c.p);
+  tex(0, RT.scene.tex); tex(1, RT.a1.tex); tex(2, RT.b1.tex); tex(3, RT.c1.tex);
+  gl.uniform1i(c.u.uScene, 0); gl.uniform1i(c.u.uB1, 1); gl.uniform1i(c.u.uB2, 2); gl.uniform1i(c.u.uB3, 3);
+  gl.uniform2f(c.u.uRes, W, H);
+  gl.uniform1f(c.u.uEnc, ENC);
+  gl.uniform1f(c.u.uTime, t);
+  gl.uniform1f(c.u.uExposure, tl.exposure);
+  gl.uniform1f(c.u.uFocusY, 0.5 + tl.headY);
+  gl.uniform1f(c.u.uAspect, W / H);
+  draw();
+
+  // words: late, small, quiet
+  const w = Math.round(tl.words * 1000) / 1000;
+  if (w !== lastWords) {
+    lastWords = w;
+    words.style.opacity = (w * 0.78).toFixed(3);
+    words.style.transform = `translateY(${((1 - w) * 7).toFixed(2)}px)`;
+    words.style.letterSpacing = (0.62 - 0.12 * w).toFixed(3) + 'em';
+  }
+}
+
+/* ---------- loop, pause when hidden, adapt resolution ---------- */
+let clock = 0, last = performance.now(), raf = 0, perfAcc = 0, perfN = 0;
+function frame(now) {
+  raf = requestAnimationFrame(frame);
+  const dt = Math.min(Math.max((now - last) / 1000, 0), 0.1); last = now;
+  if (FROZEN === null) clock += dt;
+  render(FROZEN === null ? clock : FROZEN, dt);
+
+  if (FROZEN === null && clock > 2) {
+    perfAcc += dt; perfN++;
+    if (perfN === 90) {
+      const avg = perfAcc / perfN; perfAcc = 0; perfN = 0;
+      if (avg > 1 / 50 && scale > 0.3) { scale *= 0.85; buildTargets(); }
+    }
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { cancelAnimationFrame(raf); raf = 0; }
+  else if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
+});
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); cancelAnimationFrame(raf); raf = 0; });
+canvas.addEventListener('webglcontextrestored', () => location.reload());
+raf = requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

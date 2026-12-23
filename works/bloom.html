@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloom</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070f; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; font-family: Georgia, serif; }
+  svg { width: min(92vw, 82vh); height: auto; border-radius: 16px; display: block; }
+  button { background: transparent; color: #e7c6e8; border: 1px solid #5a3a66; border-radius: 8px; padding: 8px 18px; font: inherit; font-size: 15px; cursor: pointer; }
+  button:hover { background: #1a1230; }
+</style>
+</head>
+<body>
+<svg id="s" viewBox="0 0 1080 1080"></svg>
+<button id="r">Replay</button>
+<script>
+const S = document.getElementById('s');
+const G = 860, CX = 540, FY = 470;
+const rnd = i => { const x = Math.sin(i * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+const cl = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (f, f0, f1, v0, v1, e) => { let t = cl((f - f0) / (f1 - f0), 0, 1); if (e) t = e(t); return v0 + (v1 - v0) * t; };
+const sp = (f, d) => { const t = Math.max(0, f - d) / 30; return t <= 0 ? 0 : 1 - Math.exp(-5 * t) * Math.cos(11 * t); };
+const eo = t => 1 - Math.pow(1 - t, 3), ei = t => t * t;
+const PET = 'M0 0 C -38 -40, -34 -118, 0 -150 C 34 -118, 38 -40, 0 0 Z';
+const LEAF = 'M0 0 Q 45 -32 95 0 Q 45 32 0 0 Z';
+const STEM = 'M 540 860 C 500 740, 590 600, 540 470';
+const SKY = [['#141a3a',300],['#1d1d44',460],['#2c2150',580],['#45275a',690],['#62305f',790]];
+
+function draw(f) {
+  let h = '';
+  const sky = lerp(f, 0, 40, 0, 1), z = 1 + 0.05 * f / 360;
+  h += `<g transform="translate(540 540) scale(${z}) translate(-540 -540)">`;
+  h += `<rect width="1080" height="1080" fill="#0b1026"/>`;
+  SKY.forEach(([c, y]) => { h += `<rect y="${y}" width="1080" height="${1080 - y}" fill="${c}" opacity="${sky}"/>`; });
+
+  for (let i = 0; i < 90; i++) {
+    const tw = 0.5 + 0.5 * Math.sin(f / 12 + rnd(i + 900) * 6.28);
+    const ap = lerp(f, i * 0.4, i * 0.4 + 20, 0, 1);
+    h += `<circle cx="${rnd(i) * 1080}" cy="${rnd(i + 300) * 650}" r="${0.8 + rnd(i + 600) * 2.2}" fill="#fff" opacity="${ap * (0.25 + 0.75 * tw)}"/>`;
+  }
+
+  h += `<path d="M0 820 Q 300 760 620 810 T 1080 790 V1080 H0Z" fill="#141433"/>`;
+  h += `<path d="M0 ${G} Q 270 ${G - 40} 540 ${G} T 1080 ${G} V1080 H0Z" fill="#090a18"/>`;
+
+  if (f >= 30 && f < 100) {
+    const y = lerp(f, 30, 80, -40, G - 10, ei), o = lerp(f, 85, 100, 1, 0);
+    h += `<circle cx="${CX}" cy="${y}" r="28" fill="#ffe9a8" opacity="${0.2 * o}"/><circle cx="${CX}" cy="${y}" r="10" fill="#ffe9a8" opacity="${o}"/>`;
+  }
+  if (f >= 80 && f < 120) {
+    const t = lerp(f, 80, 115, 0, 1, eo);
+    h += `<ellipse cx="${CX}" cy="${G}" rx="${10 + 190 * t}" ry="${4 + 40 * t}" fill="none" stroke="#ffd98a" stroke-width="3" opacity="${0.7 * (1 - t)}"/>`;
+  }
+
+  const sway = f > 155 ? Math.sin((f - 155) / 28) * 2.2 : 0;
+  h += `<g transform="rotate(${sway} ${CX} ${G})">`;
+  const p = lerp(f, 95, 155, 0, 1, eo);
+  h += `<path d="${STEM}" pathLength="1" fill="none" stroke="#7fd6a0" stroke-width="10" stroke-linecap="round" stroke-dasharray="1" stroke-dashoffset="${1 - p}"/>`;
+  h += `<path d="${LEAF}" fill="#5cc28a" transform="translate(532 747) rotate(-150) scale(${sp(f, 115)})"/>`;
+  h += `<path d="${LEAF}" fill="#4fb07c" transform="translate(547 648) rotate(-30) scale(${sp(f, 128) * 0.9})"/>`;
+
+  const gl = lerp(f, 160, 220, 0, 1) * (0.85 + 0.15 * Math.sin(f / 15));
+  [[280, 0.06], [200, 0.08], [130, 0.12]].forEach(([r, o]) => { h += `<circle cx="${CX}" cy="${FY}" r="${r}" fill="#ffb3d9" opacity="${o * gl}"/>`; });
+
+  const spin = Math.max(0, f - 155) * 0.15;
+  for (let i = 0; i < 10; i++) h += `<path d="${PET}" fill="#ff8fb8" transform="translate(${CX} ${FY}) rotate(${i * 36 + spin}) scale(${sp(f, 155 + i * 3)})"/>`;
+  for (let i = 0; i < 10; i++) h += `<path d="${PET}" fill="#ffd0e4" transform="translate(${CX} ${FY}) rotate(${i * 36 + 18 - spin * 0.6}) scale(${sp(f, 172 + i * 3) * 0.62})"/>`;
+  const c = sp(f, 180);
+  h += `<circle cx="${CX}" cy="${FY}" r="${36 * c}" fill="#ffe08a"/><circle cx="${CX}" cy="${FY}" r="${18 * c}" fill="#fff6d0"/>`;
+  h += `</g>`;
+
+  for (let i = 0; i < 30; i++) {
+    const t = (f - (190 + i * 4)) / 30;
+    if (t < 0 || t > 4) continue;
+    const y = FY + 140 - t * 95 - rnd(i + 40) * 60;
+    const x = CX + (rnd(i + 50) - 0.5) * 560 + Math.sin(t * 2 + i) * 25;
+    const o = Math.sin(Math.PI * t / 4);
+    h += `<circle cx="${x}" cy="${y}" r="13" fill="#fff3a0" opacity="${0.25 * o}"/><circle cx="${x}" cy="${y}" r="4" fill="#fff8c8" opacity="${o}"/>`;
+  }
+
+  const a = lerp(f, 250, 285, 0, 1, eo), b = lerp(f, 275, 305, 0, 1, eo);
+  h += `<text x="540" y="${965 + 20 * (1 - a)}" text-anchor="middle" font-size="54" fill="#fdf3ff" opacity="${a}" font-family="Georgia, serif">something bloomed, just for you</text>`;
+  h += `<text x="540" y="${1025 + 15 * (1 - b)}" text-anchor="middle" font-size="30" fill="#e7c6e8" opacity="${b}" font-family="Georgia, serif">have a lovely Friday</text>`;
+  h += `</g>`;
+  S.innerHTML = h;
+}
+
+let t0 = performance.now();
+function loop(now) {
+  const f = Math.floor((now - t0) / 1000 * 30);
+  draw(Math.min(f, 360));
+  if (f > 480) t0 = now;
+  requestAnimationFrame(loop);
+}
+document.getElementById('r').onclick = () => { t0 = performance.now(); };
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

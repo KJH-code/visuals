@@ -1,0 +1,123 @@
+@import url(fonts/pretendard/pretendard.css);
+@font-face{font-family:"Libre Franklin";src:url(fonts/libre-franklin.woff2) format("woff2");font-weight:100 900;font-display:swap}
+
+:root{
+  --dark:#050606; --plaster:#d7dad9;
+  --light:#e9e8e4; --light-2:#8d9090;
+  --ink:#131516; --ink-2:#535859;
+  --lux:0; --lux-ink:0;                                   /* 0 상영실(어두움) → 1 전시장(밝음). 스크롤이 바꾼다 */
+  --bg:color-mix(in oklab,var(--dark),var(--plaster) calc(var(--lux)*100%));
+  --fg:color-mix(in oklab,var(--light),var(--ink) calc(var(--lux-ink)*100%));
+  --fg-2:color-mix(in oklab,var(--light-2),var(--ink-2) calc(var(--lux-ink)*100%));
+  --gut:clamp(18px,2.4vw,44px);
+  --bar:60px;
+  --panel-w:min(68vw,calc((100svh - 240px)*16/9));
+  --panel-top:calc(var(--bar) + (100svh - var(--bar) - var(--panel-w)*9/16 - 118px)/2);
+  --gap:clamp(28px,5vw,96px);
+  --sans:"Libre Franklin","Pretendard Variable",Pretendard,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+}
+*{box-sizing:border-box}
+html{background:var(--dark);scrollbar-width:thin;scrollbar-color:#5d6262 transparent;-webkit-text-size-adjust:100%}
+html.locked{overflow:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);font:400 15px/1.55 var(--sans);-webkit-font-smoothing:antialiased;word-break:keep-all;overflow-x:clip}
+h1,h2,h3,p,figure{margin:0}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+:focus-visible{outline:2px solid currentColor;outline-offset:5px}
+[data-lang=ko] [lang=en],[data-lang=en] [lang=ko]{display:none}
+
+/* ---------- 위 띠: 큰 제목이 스크롤하면 이 자리로 줄어든다 ---------- */
+.bar{position:fixed;z-index:5;inset:0 0 auto;height:var(--bar);padding:0 var(--gut);display:flex;align-items:center;justify-content:space-between;pointer-events:none;color:var(--light)}
+.bar.over{background:var(--bg);color:var(--fg)}
+.bar.away:not(:focus-within){transform:translateY(-101%)}      /* 전시장에서는 내려갈 때 비켜 주고 올라갈 때 돌아온다 */
+.bar>*{pointer-events:auto}
+.name{font-size:17px;font-weight:600;letter-spacing:-.02em;line-height:1;white-space:nowrap;transform-origin:0 0}
+.name a{display:block}
+/* 작품을 전체 화면으로 볼 때는 전시 쪽 글이 물러난다 */
+.hero>.placard{transition:opacity .4s}
+.bar{transition:opacity .4s,transform .38s cubic-bezier(.3,0,.1,1)}
+.viewing .bar,.viewing .hero>.placard{opacity:0!important}
+.lang{font-size:14px;padding:10px 0 10px 16px}
+.lang:hover,.foot a:hover{text-decoration:underline;text-underline-offset:.3em;text-decoration-thickness:1px}
+
+/* ---------- 상영실 ---------- */
+.reel{position:relative;height:100svh}
+.stage{position:sticky;top:0;height:100svh;overflow:hidden}
+.hero{position:absolute;inset:0;display:block;color:var(--light)}
+.hero .screen{position:absolute;inset:0;overflow:hidden;background:#000;will-change:transform,clip-path;transform-origin:50% 50%}
+.screen{display:block}
+.screen img,.screen video,.screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover;display:block}
+.hero iframe{opacity:0;transition:opacity .9s;pointer-events:none}
+.hero.live iframe{opacity:1}
+.hero .clip{opacity:0}
+.js .hero:not(.fallback) img{opacity:0}
+.placard{display:grid;gap:3px;justify-items:start}
+.placard b{font-weight:600;font-size:17px;line-height:1.25;letter-spacing:-.012em}
+.placard i{font-style:normal;color:var(--fg-2);max-width:44ch;text-wrap:balance}
+.placard small{font-size:13px;color:var(--fg-2)}
+.hero>.placard{position:absolute;right:var(--gut);bottom:max(26px,env(safe-area-inset-bottom));text-align:right;justify-items:end}
+.track{position:absolute;top:var(--panel-top);left:0;display:flex;gap:var(--gap);padding:0 var(--gut);will-change:transform}
+.panel{flex:none;width:var(--panel-w);display:block}
+.panel .screen{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000}
+.panel .screen>*{inset:0 -5%;width:110%;transform:translateX(calc(var(--drift,0)*4%))}
+.panel .placard{padding-top:18px}
+.panel .placard b{font-size:clamp(22px,2.1vw,32px);letter-spacing:-.025em}
+.panel--hero .screen{visibility:hidden}
+.panel video{transition:opacity .38s}
+.panel video.dip,.work.playing video.dip{opacity:0}          /* 되풀이되는 순간을 짧은 어둠으로 잇는다 */
+
+/* ---------- 전시장 ---------- */
+.wall{padding:clamp(110px,17vh,200px) var(--gut) 0}
+.walltext{max-width:25em;font-size:clamp(20px,2.05vw,30px);line-height:1.42;letter-spacing:-.018em;font-weight:500;text-wrap:pretty}
+.hang{margin-top:clamp(72px,12vh,140px);display:grid;gap:clamp(64px,11vh,128px)}
+.row{display:grid;gap:clamp(28px,4.4vw,84px);align-items:center}   /* 크기가 다른 작품은 가운데 높이를 맞춰 건다 */
+.row[data-n="3"]{grid-template-columns:repeat(3,1fr);align-items:start}
+.row[data-n="2"]{grid-template-columns:7fr 5fr}
+.row[data-n="2"].flip{grid-template-columns:5fr 7fr}
+.row[data-n="1"]{grid-template-columns:minmax(0,60%);justify-content:center}
+.work{display:block}
+.work .screen{position:relative;aspect-ratio:16/9;overflow:hidden;background:#0a0b0b;box-shadow:0 1px 2px rgb(10 14 15/.35),0 26px 44px -26px rgb(10 14 15/.62)}
+.work video{opacity:0;transition:opacity .35s}
+.work.playing video{opacity:1}
+.work .placard{padding-top:18px}
+.work:hover b,.work:focus-visible b,.panel:hover b,.panel:focus-visible b{text-decoration:underline;text-underline-offset:.22em;text-decoration-thickness:1px}
+.blank{position:absolute;inset:0;display:grid;place-items:center;color:var(--light);font-weight:600;font-size:22px}
+.foot{display:flex;justify-content:space-between;padding:clamp(110px,18vh,200px) var(--gut) 34px;color:var(--fg)}
+
+/* ---------- 전체 화면 ---------- */
+.viewer{position:fixed;z-index:10;inset:0;color:#eeede9;overflow:hidden;overscroll-behavior:contain}
+.viewer[hidden]{display:none}
+.slide{position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;background:#000}
+.slide>iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block}
+.slide .cover{position:absolute;inset:0;transition:opacity 1s}
+.slide.on .cover{opacity:0}
+.through .slide{cursor:default}
+.vbar{position:absolute;inset:0 0 auto;height:92px;padding:0 var(--gut) 24px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:16px;background:linear-gradient(rgb(0 0 0/.62),transparent);opacity:0;transition:opacity .45s;pointer-events:none}
+.viewer.show .vbar{opacity:1}
+.viewer.show .vbar button{pointer-events:auto}
+.vbar svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.5;flex:none}
+.vclose{display:inline-flex;align-items:center;gap:9px;justify-self:start;min-height:44px}
+.vlabel{font-weight:600;letter-spacing:-.01em;text-align:center}
+.vnav{justify-self:end;display:flex;gap:4px;margin-right:-11px}
+.vnav button{width:44px;height:44px;display:grid;place-items:center}
+
+@media (max-width:760px){
+  :root{--panel-w:min(82vw,calc((100svh - 270px)*4/5));--panel-top:calc(var(--bar) + (100svh - var(--bar) - var(--panel-w)*5/4 - 124px)/2);--gap:22px;--bar:54px}
+  .panel .screen{aspect-ratio:4/5}
+  .panel .screen>*{inset:0 -12%;width:124%}
+  .row[data-n]{grid-template-columns:1fr!important}
+  .hang,.row{gap:60px}
+  .vclose span{display:none!important}
+}
+
+/* ---------- 움직임 줄이기: 고정·되감기 없이 옆으로 넘기는 줄로 ---------- */
+.still .stage{position:static;height:auto;overflow:visible;display:flex;flex-direction:column}
+.still .reel{height:auto}
+.still .hero{position:relative;height:100svh;order:-1}
+.still .hero::before{content:"AI can do art too.";content:"AI can do art too." / "";position:absolute;z-index:1;top:var(--bar);left:var(--gut);font-size:11.8vw;font-weight:600;letter-spacing:-.02em;line-height:1;white-space:nowrap}
+.still .bar:not(.over) .name{visibility:hidden}
+.still .track{position:static;overflow-x:auto;padding-block:70px 30px;scroll-snap-type:x proximity}
+.still .panel--hero{display:none}
+.still .panel{scroll-snap-align:center}
+html:not(.js) .track,html:not(.js) .lang{display:none}
+@media print{.reel,.viewer{display:none}}

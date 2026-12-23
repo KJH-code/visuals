@@ -1,0 +1,1880 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>It broke.</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;-webkit-user-select:none;user-select:none}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:default;background:#000}
+  #line{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);margin-top:17vh;white-space:nowrap;
+        font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;font-size:clamp(11px,1.15vw,17px);
+        letter-spacing:.36em;color:rgb(206,204,198);opacity:0;pointer-events:none;will-change:opacity,transform}
+  #fallback{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#6a6964;
+        font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;letter-spacing:.3em;font-size:13px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="line">It broke. The night did not notice.</div>
+<div id="fallback">It broke. The night did not notice.</div>
+<script>
+(function(){
+'use strict';
+/* ------------------------------------------------------------------ *
+ *  parameters, seed, rolls                                             *
+ * ------------------------------------------------------------------ */
+var Q = new URLSearchParams(location.search);
+var HAS = function(k){ return Q.has(k); };
+var NUM = function(k, d){ var v = parseFloat(Q.get(k)); return isFinite(v) ? v : d; };
+var SELF = HAS('t') || HAS('stir') || HAS('seed') || HAS('auto') || HAS('from') || HAS('taps');
+// t / from: seconds after tap 3 (negative allowed), or "h+0.2" (after the hold begins) / "i+0.1" (after the impact)
+function parseT(k){ var raw = Q.get(k); if (raw === null) return null; var m = /^([hi])([+-]?[0-9.]*)$/.exec(raw.trim().replace(/ /g, '+')); if (m) return { mode: m[1], t: parseFloat(m[2] || '0') || 0 }; var v = parseFloat(raw); return { mode: null, t: isFinite(v) ? v : 0 }; }
+var FAST_P   = parseT('t'), FROM_P = parseT('from');
+var FAST_T   = FAST_P ? FAST_P.t : null;
+var TAPS_SET = HAS('taps'), TAPS = [0, 0.9, 1.6];              // page times of the three scripted taps
+if (TAPS_SET){ var tp = Q.get('taps').split(',').map(parseFloat); if (tp.length === 3 && tp.every(isFinite) && tp[0] <= tp[1] && tp[1] <= tp[2]) TAPS = tp; }
+var STIR_S   = HAS('stir') ? Math.max(0, NUM('stir', 0)) : 0;
+var AUTO     = HAS('auto');                              // no scripted taps; t counts from page open
+var FROM_T   = FROM_P ? FROM_P.t : null;                 // fast-forward muted, then click to continue with sound
+var DBG      = Q.get('dbg');                             // debug views: city | dye | crack | scene
+var FAKE_MX  = HAS('mx') ? NUM('mx', 0.5) : null;
+var FAKE_MY  = HAS('my') ? NUM('my', 0.5) : null;
+var DEFAULT_SEED = 4184302164;
+var SEED = HAS('seed') ? (parseInt(Q.get('seed'), 10) >>> 0) : DEFAULT_SEED;
+
+function mulberry32(a){ a = a >>> 0; return function(){ a = (a + 0x6D2B79F5) | 0; var t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+var rng = mulberry32(SEED);
+function sub(){ return mulberry32(Math.floor(rng() * 4294967296)); }          // independent streams, all from the one seed
+var rngShader = sub(), rngFract = sub(), rngPhys = sub(), rngAudio = sub(), rngVoid = sub(), rngCity = sub();
+var R = function(g, a, b){ return a + (b - a) * g(); };
+
+var ACCENTS = [
+  { name: 'deep blood red',      lin: [0.62, 0.030, 0.038] },
+  { name: 'sodium-vapor amber',  lin: [1.00, 0.480, 0.095] },
+  { name: 'sick cold cyan',      lin: [0.22, 0.700, 0.800] } ];
+var TREATS = ['rain on the glass', 'clear glass with a faint reflection', 'fogged glass with a wiped clear patch'];
+var ACCENT_I = SEED % 3, TREAT_I = Math.floor(SEED / 3) % 3;
+var ACCENT = ACCENTS[ACCENT_I].lin;
+// seed point H: hint glint, auto-break, scripted taps (screen uv, origin bottom-left)
+var H = { x: (rng() < 0.5 ? R(rng, 0.18, 0.40) : R(rng, 0.60, 0.82)), y: R(rng, 0.30, 0.70) };
+// wiped patch / rain / reflection layout
+var WIPE = { x: R(rngCity, 0.30, 0.70), y: R(rngCity, 0.31, 0.44), rot: R(rngCity, -0.5, 0.5), w: R(rngCity, 0.19, 0.25), h: R(rngCity, 0.11, 0.15) };
+var SHADER_SEED = R(rngShader, 1, 999);
+console.log('[surprise] seed=' + SEED + '  accent=' + ACCENTS[ACCENT_I].name + '  treatment=' + TREATS[TREAT_I] +
+            '  seed point H=(' + H.x.toFixed(3) + ', ' + H.y.toFixed(3) + ')');
+
+/* ------------------------------------------------------------------ *
+ *  math helpers: smootherstep, C2 noise, critically damped followers  *
+ * ------------------------------------------------------------------ */
+var clamp = function(x, a, b){ return x < a ? a : x > b ? b : x; };
+var ss = function(t){ t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * t * (t * (t * 6 - 15) + 10); };
+var lerp = function(a, b, t){ return a + (b - a) * t; };
+function ihash(i){ i = (i ^ 0x9E3779B9) >>> 0; i = Math.imul(i ^ (i >>> 16), 0x85EBCA6B) >>> 0; i = Math.imul(i ^ (i >>> 13), 0xC2B2AE35) >>> 0; return ((i ^ (i >>> 16)) >>> 0) / 4294967296; }
+function vnoise(x, k){ var i = Math.floor(x), f = x - i, u = f * f * f * (f * (f * 6 - 15) + 10); return lerp(ihash(i * 7919 + k * 104729), ihash((i + 1) * 7919 + k * 104729), u) * 2 - 1; }
+function fbm(x, k){ return vnoise(x, k) * 0.62 + vnoise(x * 2.17, k + 11) * 0.26 + vnoise(x * 4.71, k + 23) * 0.12; }
+// exact critically damped step (x, v) toward target; returns via out array
+function cdamp(st, i, target, w, dt){ var x = st[i], v = st[i + 1], e = Math.exp(-w * dt), d = x - target; st[i] = target + (d + (v + w * d) * dt) * e; st[i + 1] = (v - (v + w * d) * w * dt) * e; }
+// two-stage follower: C2 even when the target steps
+function Damp2(v, w){ this.s = new Float64Array([v, 0, v, 0]); this.w = w; }
+Damp2.prototype.step = function(target, dt){ cdamp(this.s, 0, target, this.w, dt); cdamp(this.s, 2, this.s[0], this.w, dt); return this.s[2]; };
+Damp2.prototype.get = function(){ return this.s[2]; };
+
+/* ------------------------------------------------------------------ *
+ *  GL setup                                                            *
+ * ------------------------------------------------------------------ */
+var canvas = document.getElementById('c');
+var lineEl = document.getElementById('line');
+var GLOPT = { antialias: false, alpha: false, depth: true, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' };
+var gl = HAS('gl1') ? null : canvas.getContext('webgl2', GLOPT);
+var IS2 = !!gl;
+if (!gl) gl = canvas.getContext('webgl', GLOPT) || canvas.getContext('experimental-webgl', GLOPT);
+if (!gl){ document.getElementById('fallback').style.display = 'flex'; return; }
+
+var EXT = {};
+var HALF = null;   // { internal, format, type } for half-float render targets, or null
+(function detect(){
+  if (IS2){
+    var e = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
+    if (e) HALF = { internal: gl.RGBA16F, format: gl.RGBA, type: gl.HALF_FLOAT };
+    EXT.uint = true;
+  } else {
+    var t = gl.getExtension('OES_texture_half_float'), c = gl.getExtension('EXT_color_buffer_half_float');
+    EXT.halfLinear = !!gl.getExtension('OES_texture_half_float_linear');
+    if (t && c) HALF = { internal: gl.RGBA, format: gl.RGBA, type: t.HALF_FLOAT_OES };
+    EXT.uint = !!gl.getExtension('OES_element_index_uint');
+  }
+  // verify by really building a framebuffer
+  if (HALF){
+    var tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, HALF.internal, 4, 4, 0, HALF.format, HALF.type, null);
+    var fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    var ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE && gl.getError() === gl.NO_ERROR;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.deleteFramebuffer(fb); gl.deleteTexture(tex);
+    if (!ok) HALF = null;
+  }
+})();
+var HDR = !!HALF;                       // scene buffer in half float
+var HALF_FILTER = HDR && (IS2 || EXT.halfLinear);   // can we LINEAR-filter half float textures
+var GLPATH = (IS2 ? 'WebGL2' : 'WebGL1') + (HDR ? ' / half-float targets' : ' / RGBA8 fallback');
+console.log('[surprise] ' + GLPATH);
+
+function compileShader(type, src){
+  var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)){ console.error(gl.getShaderInfoLog(s), src.split('\n').map(function(l, i){ return (i + 1) + ': ' + l; }).join('\n')); }
+  return s;
+}
+var PRE_F = '#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nprecision highp int;\n';
+var PRE_V = 'precision highp float;\n';
+function makeProgram(vs, fs){
+  var p = gl.createProgram();
+  gl.attachShader(p, compileShader(gl.VERTEX_SHADER, PRE_V + vs));
+  gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, PRE_F + fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error('link: ' + gl.getProgramInfoLog(p));
+  var prog = { p: p, u: {}, a: {} };
+  var n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (var i = 0; i < n; i++){ var info = gl.getActiveUniform(p, i); var nm = info.name.replace(/\[0\]$/, ''); prog.u[nm] = gl.getUniformLocation(p, info.name); }
+  n = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES);
+  for (i = 0; i < n; i++){ var ai = gl.getActiveAttrib(p, i); prog.a[ai.name] = gl.getAttribLocation(p, ai.name); }
+  return prog;
+}
+var curProg = null;
+function use(prog){ if (curProg !== prog){ gl.useProgram(prog.p); curProg = prog; } return prog; }
+function U1f(p, n, v){ var l = p.u[n]; if (l) gl.uniform1f(l, v); }
+function U2f(p, n, x, y){ var l = p.u[n]; if (l) gl.uniform2f(l, x, y); }
+function U3f(p, n, x, y, z){ var l = p.u[n]; if (l) gl.uniform3f(l, x, y, z); }
+function U4f(p, n, x, y, z, w){ var l = p.u[n]; if (l) gl.uniform4f(l, x, y, z, w); }
+function U1i(p, n, v){ var l = p.u[n]; if (l) gl.uniform1i(l, v); }
+function Utex(p, n, unit, tex){ var l = p.u[n]; if (l){ gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(l, unit); } }
+
+// render targets
+function makeRT(w, h, opt){
+  opt = opt || {};
+  var rt = { w: w, h: h, tex: gl.createTexture(), fb: gl.createFramebuffer(), half: !!opt.half && HDR, filter: opt.filter !== false, mip: !!opt.mip, depth: !!opt.depth };
+  gl.bindTexture(gl.TEXTURE_2D, rt.tex);
+  var filt = rt.filter && (!rt.half || HALF_FILTER) ? gl.LINEAR : gl.NEAREST;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, rt.mip ? gl.LINEAR_MIPMAP_LINEAR : filt);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (rt.half) gl.texImage2D(gl.TEXTURE_2D, 0, HALF.internal, w, h, 0, HALF.format, HALF.type, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rt.tex, 0);
+  if (rt.depth){ rt.rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rt.rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rt.rb); }
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) console.error('framebuffer incomplete', w, h, opt);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return rt;
+}
+function delRT(rt){ if (!rt) return; gl.deleteTexture(rt.tex); gl.deleteFramebuffer(rt.fb); if (rt.rb) gl.deleteRenderbuffer(rt.rb); }
+function bindRT(rt){ if (rt){ gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fb); gl.viewport(0, 0, rt.w, rt.h); } else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); } }
+
+// full-screen quad
+var quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+function drawQuad(prog){
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  var loc = prog.a.aPos; gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+var VS_QUAD = 'attribute vec2 aPos; varying vec2 vUV; void main(){ vUV = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }';
+
+/* ------------------------------------------------------------------ *
+ *  shared GLSL                                                         *
+ * ------------------------------------------------------------------ */
+var GLSL_COMMON = [
+'float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }',
+'vec2 hash22(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }',
+'float qs(float t){ t = clamp(t, 0.0, 1.0); return t*t*t*(t*(t*6.0-15.0)+10.0); }',
+'float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*f*(f*(f*6.0-15.0)+10.0);',
+'  return mix(mix(hash12(i), hash12(i+vec2(1,0)), u.x), mix(hash12(i+vec2(0,1)), hash12(i+vec2(1,1)), u.x), u.y); }',
+'float fbm(vec2 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ v += a * vnoise(p); p = p * 2.03 + vec2(17.1, 9.3); a *= 0.5; } return v; }',
+'vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }',
+'vec3 toSRGB(vec3 c){ return mix(c*12.92, 1.055*pow(max(c, vec3(0.0)), vec3(1.0/2.4))-0.055, step(vec3(0.0031308), c)); }',
+'float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }'
+].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  city shader: photographic night city, out of focus, in haze        *
+ * ------------------------------------------------------------------ */
+var FS_CITY = GLSL_COMMON + '\n' + [
+'varying vec2 vUV;',
+'uniform vec2 uRes; uniform float uT, uSeed, uOutScale, uPx, uEnc;',
+'uniform vec2 uPar; uniform vec3 uAccent; uniform vec4 uSign;',
+// the sky: near black above, a warm grey-brown light pollution at the horizon, thin cloud drifting
+'vec3 skyAt(vec2 uv){',
+'  float h = clamp((uv.y - 0.26) / 0.74, 0.0, 1.0);',
+'  vec3 top = vec3(0.0010, 0.0011, 0.0016), hor = vec3(0.050, 0.038, 0.029);',
+'  vec3 s = mix(hor, top, pow(h, 0.50));',
+'  s += uAccent * 0.008 * pow(1.0 - h, 4.0);',
+'  s *= 0.84 + 0.16 * fbm(uv * vec2(2.2, 4.5) + vec2(uT * 0.006, 0.0));',
+'  s *= mix(1.0, 0.05 + 0.05 * fbm(uv * vec2(9.0, 30.0)), smoothstep(0.235, 0.165, uv.y));',
+'  return s; }',
+// a defocused point light: soft disc, brighter rim, cat\'s-eye clipping toward the frame edge
+'float bokeh(vec2 p, vec2 c, float r, vec2 uv){',
+'  float d = length(p - c);',
+'  float disc = smoothstep(r + 0.9, r - 0.9, d) * (0.70 + 0.55 * smoothstep(r - 2.4, r - 0.4, d));',
+'  float d2 = length(p - c + (uv - 0.5) * r * 1.25);',
+'  disc *= smoothstep(r * 1.12 + 1.0, r * 1.12 - 1.0, d2);',
+'  return disc; }',
+// light state: 1 = on. The city lives its own life: now and then one window goes off or comes on
+// (page time, before and after the glass, the same). A switch takes 0.2 s.
+'float lightState(vec2 wuv, float h, float hb){',
+'  if (h < 0.72) return 1.0;',
+'  float per = 19.0 + 23.0 * hb; float sl = uT / per + hb * 9.0 + h * 3.0; float slot = floor(sl), fr = fract(sl);',
+'  float r0 = step(0.14, hash12(vec2(slot, h * 97.0 + hb * 11.0))), r1 = step(0.14, hash12(vec2(slot - 1.0, h * 97.0 + hb * 11.0)));',
+'  return mix(r1, r0, qs(fr * per / 0.2)); }',
+// the roof line of building b at x (layer space): a lower tier on one side of about half of them; with structures,
+// a water tank or stair bulkhead (a small box) and, on a few, a mast. mx/mtop: the mast, for its beacon (-1: none).
+'float roofAt(float wx, float b, float fl, float base, float rng_, float cw, float e, float withS, out float mx, out float mtop){',
+'  float hb = hash12(vec2(b, fl * 13.0 + uSeed)), hb2 = hash12(vec2(b * 3.1, fl * 7.0 + uSeed));',
+'  float top = base + rng_ * (0.25 + 0.75 * hb * hb) + rng_ * 0.9 * step(0.93, hb2) * hb2;',
+'  float fx = fract(wx / cw);',
+'  vec2 hs = hash22(vec2(b * 5.3, fl + 21.0 + uSeed)), hq = hash22(vec2(b * 2.7, fl + 23.0 + uSeed));',
+'  float split = 0.3 + 0.4 * hq.x, flip = step(0.5, hq.y), tiered = step(0.45, hs.x);',
+'  float onLow = mix(step(split, fx), 1.0 - step(split, fx), flip) * tiered;',
+'  float high = top; top -= onLow * (0.10 + 0.25 * hs.y) * (top - base);',
+'  mx = -1.0; mtop = top;',
+'  if (withS > 0.5){',
+'    vec2 hr = hash22(vec2(b * 4.1, fl + 25.0 + uSeed)); float bx = 0.18 + 0.64 * hr.x, bw = (0.05 + 0.09 * hr.y) * cw;',
+'    float box = smoothstep(bw + e, bw - e, abs(fx - bx) * cw) * step(0.4, hs.y) * (1.0 - onLow);',
+'    top += box * (0.03 + 0.05 * hr.y) * rng_;',
+'    vec2 hm = hash22(vec2(b * 6.7, fl + 27.0 + uSeed)); float mxf = 0.12 + 0.76 * hm.x, mw = 0.9 * uPx / uRes.y;',
+'    float lowM = mix(step(split, mxf), 1.0 - step(split, mxf), flip) * tiered;',
+'    float hasM = step(0.72, hm.y) * step(0.5, fl) * (1.0 - lowM);',
+'    float mast = smoothstep(mw + e * 0.7, mw - e * 0.7, abs(fx - mxf) * cw) * hasM;',
+'    float mh = (0.08 + 0.10 * hm.x) * rng_; top += mast * mh;',
+'    mx = mix(-1.0, (floor(wx / cw) + mxf) * cw, hasM); mtop = high + mh; }',
+'  return top; }',
+'void main(){',
+'  vec2 uv = vUV; vec2 px = uv * uRes;',
+'  vec3 col = skyAt(uv);',
+'  vec3 dark = vec3(0.0010, 0.0011, 0.0014);',
+'  for (int l = 0; l < 3; l++){',
+'    float fl = float(l);',
+'    float cw = (l == 0) ? 0.017 : (l == 1) ? 0.033 : 0.072;        // building width',
+'    float base = (l == 0) ? 0.355 : (l == 1) ? 0.300 : 0.225;        // ground line',
+'    float rng_ = (l == 0) ? 0.16 : (l == 1) ? 0.26 : 0.36;           // height range',
+'    float haze = (l == 0) ? 0.60 : (l == 1) ? 0.32 : 0.10;           // atmospheric perspective: the far rows fade toward the glow',
+'    float par = (l == 0) ? 0.25 : (l == 1) ? 0.55 : 1.0;',
+'    float r = ((l == 0) ? 1.7 : (l == 1) ? 2.7 : 4.3) * uPx;         // bokeh radius in px',
+'    vec2 ww = (l == 0) ? vec2(0.0050, 0.0082) : (l == 1) ? vec2(0.0112, 0.0165) : vec2(0.0205, 0.0290);',
+'    float plit = (l == 0) ? 0.42 : (l == 1) ? 0.40 : 0.36;',
+'    vec2 w = vec2(uv.x + uPar.x * par + fl * 0.37, uv.y + uPar.y * par * 0.6);',
+'    vec2 lay = vec2(uPar.x * par + fl * 0.37, uPar.y * par * 0.6);                 // layer space -> uv: subtract this',
+'    float b = floor(w.x / cw); float hb = hash12(vec2(b, fl * 13.0 + uSeed)); float hb2 = hash12(vec2(b * 3.1, fl * 7.0 + uSeed));',
+// the near-layer building under the sign is tall enough to carry it
+'    float signWx = uSign.x + lay.x;',
+'    float signLift = (l == 2) ? step(abs(w.x - signWx), uSign.z * 0.5 + 0.02) : 0.0;',
+// silhouette: as soft as the bokeh of its row, three taps across so the vertical edges go soft too
+'    float e = 0.8 * r / uRes.y;',
+'    float mx, mt, mx0 = -1.0, mt0 = 0.0, top0 = base, sil = 0.0;',
+'    for (int q = -1; q <= 1; q++){ float wx = w.x + float(q) * e * 0.8; float bq = floor(wx / cw);',
+'      float topq = roofAt(wx, bq, fl, base, rng_, cw, e, 1.0, mx, mt);',
+'      if (l == 2) topq = max(topq, mix(topq, uSign.y + 0.06, step(abs(wx - signWx), uSign.z * 0.5 + 0.02)));',
+'      if (q == 0){ mx0 = mx; mt0 = mt; top0 = topq; }',
+'      sil += smoothstep(topq + e, topq - e, w.y); }',
+'    sil = sil / 3.0 * step(base - 0.04, w.y);',
+'    vec3 hz = mix(vec3(0.012, 0.014, 0.020), skyAt(uv) * 1.2, 0.5);',
+'    vec3 body = mix(dark, hz, haze);',
+'    body += vec3(0.006, 0.005, 0.0045) * (1.0 - haze) * pow(1.0 - clamp((w.y - base) / 0.3, 0.0, 1.0), 2.0);',   // street glow from below
+'    body += vec3(0.005, 0.0042, 0.004) * (0.3 + 0.7 * hash12(vec2(b * 2.3, fl + 9.0 + uSeed))) * ((l == 0) ? 1.0 : 0.45) * smoothstep(top0, top0 - 0.25, w.y);',
+'    col = mix(col, body, sil);',
+// windows: aligned grids per building; lit ones cluster by floor and by block; sizes and brightness vary; some behind curtains
+'    float occ = hash12(vec2(b * 1.7 + 5.0, fl + uSeed)); occ = occ < 0.22 ? 0.0 : (0.25 + 0.75 * occ);',
+'    vec2 off = hash22(vec2(b, fl + 3.0 + uSeed)) * ww;',
+'    vec2 g = (w - off) / ww; vec2 gi = floor(g);',
+'    vec3 lights = vec3(0.0);',
+'    for (int j = -1; j <= 1; j++) for (int k = -1; k <= 1; k++){',
+'      vec2 cell = gi + vec2(float(j), float(k));',
+'      vec2 cuv = (cell + 0.5) * ww + off;                                   // window centre (layer space)',
+'      float cb = floor(cuv.x / cw); if (cb != b) continue;                 // window belongs to another building',
+'      vec2 hh = hash22(cell * vec2(1.3, 0.7) + fl * 31.0 + uSeed);',
+'      float floorF = mix(0.25, 1.0, step(0.42, hash12(vec2(b * 2.9 + 1.0, cell.y * 0.37 + fl * 1.7 + uSeed))));',
+'      float zoneF = 0.35 + 0.65 * smoothstep(0.3, 0.7, vnoise(cell * vec2(0.21, 0.17) + vec2(b * 9.1, fl * 3.3 + uSeed)));',
+'      if (hh.x > plit * occ * floorF * zoneF) continue;',
+'      float dmx, dmt; float ctop = roofAt(cuv.x, cb, fl, base, rng_, cw, e, 0.0, dmx, dmt);',
+'      if (l == 2) ctop = max(ctop, mix(ctop, uSign.y + 0.06, step(abs(cuv.x - signWx), uSign.z * 0.5 + 0.02)));',
+'      if (cuv.y > ctop - ww.y * 0.8 || cuv.y < base + ww.y * 0.5) continue;',
+'      vec2 cpx = (cuv - lay) * uRes;',
+'      vec3 h3 = vec3(hash12(cell * 1.9 + fl * 3.0 + uSeed + 1.0), hash12(cell * 2.3 + fl * 5.0 + uSeed + 2.0), hash12(cell * 0.7 + fl * 9.0 + uSeed + 3.0));',
+'      float curt = step(0.70, h3.x);                                       // a curtain or a blind: wider, dimmer, warmer',
+'      float rr = r * (0.75 + 0.6 * h3.y) * (1.0 + 0.8 * curt);',
+'      float bk = bokeh(px, cpx, rr, uv); if (bk <= 0.0) continue;',
+'      float bright = (0.15 + 1.9 * pow(hh.y, 3.0)) * sqrt(1.9 / rr) * 0.9 * (1.0 - 0.65 * curt);',
+'      float temp = h3.z; vec3 tint = mix(vec3(1.0, 0.70, 0.42), vec3(0.72, 0.84, 1.0), temp * temp);',
+'      tint = mix(tint, vec3(luma(tint)), 0.25); tint = mix(tint, vec3(1.0, 0.78, 0.55), curt * 0.5);',
+'      tint = mix(tint, vec3(0.70, 0.78, 0.92) * luma(tint), haze * 0.6);',
+'      float st = lightState(cuv - vec2(fl * 0.37, 0.0), hash12(cell + 9.0 + fl), hb);',
+'      lights += tint * bright * bk * st * mix(1.0, 0.30, haze);',
+'    }',
+// a beacon on the mast of a tall tower
+'    if (mx0 >= 0.0 && hb > 0.6){',
+'      vec2 bc = vec2(mx0, mt0 + 0.002) - lay;',
+'      float pulse = 0.25 + 0.75 * pow(qs(0.5 + 0.5 * sin(uT * 3.3 + hb * 6.28)), 2.0);',
+'      float st = lightState(vec2((b + 0.5) * cw, top0), hb, hb2);',
+'      lights += vec3(1.0, 0.10, 0.04) * 1.1 * pulse * bokeh(px, bc * uRes, r * 1.0, uv) * st * mix(1.0, 0.4, haze);',
+'    }',
+// the one sign (accent), a soft lit rectangle on the near layer
+'    if (l == 2){',
+'      vec2 sc = uSign.xy;',
+'      vec2 dd = abs(uv - sc) - vec2(uSign.z, uSign.w) * 0.5;',
+'      float sr = 3.2 * uPx / uRes.y;',
+'      float md = max(dd.x, dd.y); float rect = smoothstep(sr, -sr, md);',
+'      float tube = 0.55 + 0.45 * (1.0 - smoothstep(0.0, uSign.w * 0.5, abs(uv.y - sc.y)));',
+'      float letters = 0.72 + 0.28 * smoothstep(0.35, 0.65, vnoise(vec2((uv.x - sc.x) * 160.0, 4.0)));',
+'      float halo = exp(-max(md, 0.0) * 70.0) * 0.30;',
+'      float hum = 0.90 + 0.10 * vnoise(vec2(uT * 2.1, 7.0));',
+'      float st = lightState(uSign.xy, 0.5, 0.3);',
+'      lights += uAccent * 1.3 * (rect * tube * letters + halo) * hum * st;',
+'    }',
+// street lamps along the ground line, each with its smear in the wet road below
+'    if (l >= 1){ float sx = 0.014 * (1.0 + fl * 0.6); float sb = floor(w.x / sx); vec3 lh = vec3(hash12(vec2(sb, fl + 4.0 + uSeed)), hash12(vec2(sb * 1.7, fl + 8.0 + uSeed)), hash12(vec2(sb * 2.9, fl + 12.0 + uSeed)));',
+'      float lb = hash12(vec2(sb * 3.7, fl + 16.0 + uSeed));',
+'      float near = pow(lh.z, 1.6) * step(1.5, fl);                                   // the near row scatters in depth toward the road',
+'      vec2 scen = vec2((sb + 0.2 + 0.6 * lh.x) * sx, base + 0.006 - 0.050 * near);',
+'      vec2 scpx = (scen - lay) * uRes; float lr = r * (0.55 + 0.5 * lh.y + 0.9 * near);',
+'      float sbk = bokeh(px, scpx, lr, uv); float sst = lightState(scen, hash12(vec2(sb, 2.0 + fl)), 0.5) * step(0.58, lh.y) * (0.3 + 1.4 * lb * lb);',
+'      vec3 lc = (lh.x < 0.5) ? vec3(1.0, 0.62, 0.30) : (lh.x < 0.85) ? vec3(1.0, 0.85, 0.65) : vec3(0.80, 0.88, 1.0);',
+'      float dyl = scen.y - w.y; float refl = exp(-pow((px.x - scpx.x) / (lr * 1.6), 2.0)) * smoothstep(0.0, 0.004, dyl) * exp(-dyl / (0.014 + 0.016 * near)) * (0.5 + 0.5 * vnoise(vec2(w.x * 90.0, w.y * 700.0 + uT * 0.3)));',
+'      lights += lc * 0.45 * sst * mix(1.0, 0.6, haze) * (sbk * sqrt(r / lr) + refl * 0.22); }',
+// the road in front: a few cars, white one way and red the other, each light doubled in the wet asphalt
+'    if (l == 2){ float roadY = base - 0.060;',
+'      for (int c = 0; c < 6; c++){ float fc = float(c); float dir = (c < 3) ? 1.0 : -1.0; float spd = 0.022 + 0.022 * hash12(vec2(fc, 3.0 + uSeed));',
+'        float cx = fract(uT * spd * dir + hash12(vec2(fc, 5.0 + uSeed))) * 1.5 - 0.25;',
+'        float cy = roadY + dir * 0.0045 + 0.003 * (hash12(vec2(fc, 6.0)) - 0.5);',
+'        vec2 dlt = w - vec2(cx, cy); float along = dlt.x * dir;',
+'        float core = (exp(-pow((dlt.x - 0.0035) / 0.0032, 2.0)) + exp(-pow((dlt.x + 0.0035) / 0.0032, 2.0))) * exp(-pow(dlt.y / 0.0022, 2.0));',
+'        float trail = exp(-max(-along, 0.0) / 0.012) * step(along, 0.0) * exp(-pow(dlt.y / 0.0022, 2.0)) * 0.3;',
+'        vec3 cc = (dir > 0.0) ? vec3(1.0, 0.95, 0.85) : vec3(1.0, 0.12, 0.06);',
+'        float dyc = cy - w.y; float rr2 = exp(-pow(dlt.x / 0.006, 2.0)) * smoothstep(0.0, 0.002, dyc) * exp(-dyc / 0.010) * 0.28 * (0.5 + 0.5 * vnoise(vec2(w.x * 120.0, w.y * 900.0)));',
+'        lights += cc * (core * 0.7 + trail * 0.5 + rr2);',
+'      }',
+// the wet road itself: a faint sheen of the glow above
+'      col += vec3(0.050, 0.038, 0.029) * 0.10 * exp(-pow((w.y - (roadY - 0.012)) / 0.008, 2.0)) * (0.25 + 0.75 * fbm(vec2(w.x * 14.0, w.y * 300.0)));',
+'    }',
+'    col += lights;',
+'  }',
+'  vec3 o = col * uOutScale; if (uEnc > 0.5) o = sqrt(max(o, vec3(0.0)));',
+'  gl_FragColor = vec4(o, 1.0);',
+'}'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  crack pass: segments grow with smootherstep; encodes intensity +    *
+ *  normal + signed side, read by the pane shader as light only         *
+ * ------------------------------------------------------------------ */
+// a segment grows linearly from A toward B over [t0, t0+dur]; the speed profile lives in the schedule.
+// once grown it never changes: cracks are permanent and static.
+var VS_CRACK = [
+'attribute vec2 aA, aB, aTime, aCorner; attribute float aW;',
+'uniform float uT, uW, uAsp;',
+'varying float vSide; varying vec2 vPerp; varying float vW;',
+'void main(){',
+'  float g = clamp((uT - aTime.x) / max(aTime.y, 1e-4), 0.0, 1.0); float w = uW * aW;',
+'  vec2 a = aA * vec2(uAsp, 1.0), b = a + (aB * vec2(uAsp, 1.0) - a) * g;',
+'  vec2 d = aB * vec2(uAsp, 1.0) - a; float L = length(d); vec2 dir = L > 1e-6 ? d / L : vec2(1.0, 0.0); vec2 perp = vec2(-dir.y, dir.x);',
+'  vec2 p = mix(a, b, aCorner.x) + dir * (aCorner.x * 2.0 - 1.0) * w * 0.7 + perp * aCorner.y * w;',
+'  if (g <= 0.0) p = a;',
+// each segment is its own facet: the stored normal is tilted by a per-segment angle, so only the
+// segments that happen to face the light catch it; the others only refract
+'  float h = fract(sin(dot(aA, vec2(12.9898, 78.233))) * 43758.5453); float ta = (h - 0.5) * 1.5; float ct = cos(ta), st = sin(ta);',
+'  vSide = aCorner.y; vPerp = vec2(ct * perp.x - st * perp.y, st * perp.x + ct * perp.y); vW = aW;',
+'  gl_Position = vec4((p / vec2(uAsp, 1.0)) * 2.0 - 1.0, 0.0, 1.0);',
+'}'].join('\n');
+var FS_CRACK = [
+'varying float vSide; varying vec2 vPerp; varying float vW;',
+'void main(){',
+'  float d = abs(vSide);',
+'  float inten = min(1.0, pow(1.0 - d, 1.6) * (0.7 + 0.3 * vW));',
+'  gl_FragColor = vec4(inten, vPerp * 0.5 + 0.5, vSide * 0.5 + 0.5);',
+'}'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  pane shader: the glass, its treatment, cracks as light, hint glint  *
+ * ------------------------------------------------------------------ */
+var VS_PANE = [
+'attribute vec2 aPos; uniform mat4 uVP; uniform float uOrtho; uniform vec2 uPaneHalf;',
+'varying vec2 vUV; varying vec3 vWorld;',
+'void main(){ vUV = aPos / uPaneHalf * 0.5 + 0.5; vWorld = vec3(aPos, 0.0);',
+'  vec4 cp = uVP * vec4(aPos, 0.0, 1.0); gl_Position = mix(cp, vec4(vUV * 2.0 - 1.0, 0.0, 1.0), uOrtho); }'].join('\n');
+var FS_PANE = GLSL_COMMON + '\n' + [
+'varying vec2 vUV; varying vec3 vWorld;',
+'uniform sampler2D uCity, uCrack;',
+'uniform float uT, uSeqT, uSeed, uTreat, uGlass, uInScale, uOutScale, uWipeRot, uAsp, uHasMip, uPx;',
+'uniform vec3 uHint, uCamPos, uTap; uniform vec4 uWipe; uniform vec2 uRes, uP3; uniform float uDbg, uEnc, uCityEnc, uVib, uCrush;',
+'vec2 rot(vec2 p, float a){ float c = cos(a), s = sin(a); return vec2(c*p.x - s*p.y, s*p.x + c*p.y); }',
+'vec3 city(vec2 uv, float bias){ vec3 c = texture2D(uCity, uv, bias * uHasMip).rgb; if (uCityEnc > 0.5) c *= c; return c * uInScale; }',
+'void main(){',
+'  vec2 uv = vUV;',
+'  vec4 ck = texture2D(uCrack, uv) * uGlass;',
+'  float ci = ck.r; vec2 cn = ck.gb * 2.0 - 1.0; float sd = ck.a * 2.0 - 1.0;',
+// refraction across the crack: signed, strongest just off the centre, zero on it (no seam)
+'  float prof = sd * ci;',
+// the glass itself trembles while the cracks run: a high-frequency flutter of the refraction, amplitude from the crack speed
+'  float vib = uVib * ci * (vnoise(vec2(uSeqT * 97.0 + uv.y * 7.0, 1.0)) - 0.5) * 2.0;',
+'  vec2 disp = cn * (prof * 0.06 * (1.0 + vib * 1.4) + vib * 0.004) * vec2(1.0 / uAsp, 1.0);',
+'  float fog = 0.0, wipe = 0.0, inside = 0.0, dropSpec = 0.0, dropEdge = 0.0; vec2 dropDisp = vec2(0.0);',
+'  float blur = 0.0;',
+'  if (uGlass > 0.5 && uTreat > 1.5){',
+// fogged glass with a wiped clear patch
+'    vec2 d = rot(uv - uWipe.xy, uWipeRot); d.x /= uAsp * 0.6;',
+'    float e = length(vec2(d.x / uWipe.z, d.y / uWipe.w)) + 0.10 * (vnoise(uv * 13.0 + 3.0) - 0.5) + 0.05 * (vnoise(uv * 41.0) - 0.5);',
+'    wipe = 1.0 - smoothstep(0.72, 1.08, e);',
+// drips that ran down from the wiped edge
+'    float dripx = vnoise(vec2(uv.x * 140.0, 2.0)); float drip = smoothstep(0.84, 0.97, dripx) * 0.7 * smoothstep(0.0, 0.2, (uWipe.y - 0.5 * uWipe.w) - uv.y) * (1.0 - smoothstep(0.0, 0.30, (uWipe.y - 0.5 * uWipe.w) - uv.y)) * step(abs(rot(uv - uWipe.xy, uWipeRot).x), uWipe.z * uAsp * 0.5);',
+'    float cond = 0.80 + 0.30 * (fbm(uv * vec2(4.0, 3.0) + 11.0) - 0.5);',
+'    fog = clamp(cond * (1.0 - max(wipe, drip) * 0.95), 0.0, 1.0);',
+// micro droplets of condensation: refract (inverted), tiny specular catch, soft darker rim
+'    vec2 dp = uv * vec2(uAsp, 1.0) * 95.0; vec2 ci2 = floor(dp), cf = fract(dp);',
+'    vec2 hh = hash22(ci2 + uSeed); vec2 centre = 0.22 + 0.56 * hh; float rad = 0.14 + 0.24 * hash12(ci2 + 7.0);',
+'    vec2 q = cf - centre; float dd = length(q) / rad;',
+'    inside = smoothstep(1.0, 0.72, dd) * fog * step(0.62, hash12(ci2 + 3.0));',
+'    dropDisp = -q / rad * inside * 0.007 * vec2(1.0 / uAsp, 1.0);',
+'    dropSpec = inside * pow(max(0.0, 1.0 - length(q / rad - vec2(-0.32, 0.34)) * 2.4), 3.0);',
+'    dropEdge = inside * smoothstep(0.55, 1.0, dd) * 0.13;',
+'    blur = fog * 3.6 * (1.0 - inside * 0.75);',
+'  } else if (uGlass > 0.5 && uTreat < 0.5){',
+// rain: two scales of drops sliding down, inverted refraction, catch, soft edge
+'    for (int s = 0; s < 2; s++){ float sc = s == 0 ? 26.0 : 60.0; float spd = s == 0 ? 0.035 : 0.09;',
+'      vec2 dp = (uv + vec2(0.0, uT * spd)) * vec2(uAsp, 1.0) * sc; vec2 ci2 = floor(dp), cf = fract(dp);',
+'      vec2 hh = hash22(ci2 + uSeed + float(s) * 17.0); vec2 centre = 0.2 + 0.6 * hh; float rad = (0.10 + 0.22 * hash12(ci2 + 5.0)) * step(0.55, hash12(ci2 + 9.0 + float(s)));',
+'      vec2 q = cf - centre; q.y *= 0.75; float dd = length(q) / max(rad, 1e-4); float ins = smoothstep(1.0, 0.7, dd) * step(1e-3, rad);',
+'      dropDisp += -q / max(rad, 1e-4) * ins * 0.02 * vec2(1.0 / uAsp, 1.0); dropSpec += ins * pow(max(0.0, 1.0 - length(q / max(rad, 1e-4) - vec2(-0.3, 0.35)) * 2.2), 3.0); dropEdge += ins * smoothstep(0.6, 1.0, dd) * 0.3; }',
+'    blur = 0.4;',
+'  } else if (uGlass > 0.5){ blur = 0.25; }',
+'  if (uDbg > 1.5) blur = 4.0;',
+'  blur *= 1.0 - ci * 0.92;',                                        // the crack scratches the fog off: sharp along the line
+'  vec3 col = city(uv + disp + dropDisp, blur);',
+'  if (uDbg > 0.5 && uDbg < 1.5){ gl_FragColor = vec4(vec3(fog, wipe, blur * 0.25) * uOutScale, 1.0); return; }',
+// fog scatters: lifts shadows slightly and desaturates
+'  col = mix(col, vec3(luma(col)) * 1.06 + vec3(0.015, 0.016, 0.019), fog * 0.75);',
+'  col *= 1.0 - dropEdge;',
+'  col += dropSpec * vec3(0.9, 0.93, 1.0) * 0.035;',
+'  if (uGlass > 0.5){',
+'    col *= vec3(0.90, 0.93, 0.97);',
+// cracks: every segment is a facet; the ones facing the (very slowly drifting) light catch it as a thin
+// bright hairline, the rest show only as refraction and a faint edge. Nothing flickers, nothing fades.
+'    float la = 2.2 + 0.5 * vnoise(vec2(uT * 0.08, 5.0)); vec2 L2 = vec2(cos(la), sin(la));',
+'    float facing = dot(normalize(cn + vec2(1e-5)), L2); float glint = smoothstep(0.30, 0.92, abs(facing));',
+'    float line = ci * (0.09 + 0.91 * glint);',
+'    col += line * vec3(0.86, 0.90, 1.0) * 0.36;',
+// the impact point: a small crushed zone, white, granular
+'    vec2 cd = (uv - uP3) * vec2(uAsp, 1.0); float cr = length(cd) / 0.0167;',
+'    float crush = uCrush * (smoothstep(1.0, 0.25, cr) * (0.45 + 0.55 * vnoise(uv * 700.0)) + 0.30 * exp(-cr * cr * 0.6));',
+'    col += crush * vec3(0.85, 0.88, 0.95) * 0.55;',
+// the tap itself: a white point that fades over 0.15 s (smootherstep)
+'    vec2 td = (uv - uTap.xy) * vec2(uAsp, 1.0) * uRes.y;',
+'    float tp = exp(-dot(td, td) / 18.0) + 0.25 * exp(-dot(td, td) / 160.0);',
+'    col += tp * uTap.z * vec3(0.95, 0.97, 1.0) * 2.4;',
+// hint glint: a faint anisotropic catch on the glass, breathing
+'    vec2 hd = (uv - uHint.xy) * vec2(uAsp, 1.0);',
+'    float hs = exp(-dot(hd * vec2(70.0, 260.0), hd * vec2(70.0, 260.0))) * 0.6 + exp(-dot(hd, hd) * 14000.0) * 0.5;',
+'    col += hs * uHint.z * vec3(0.78, 0.84, 0.95) * 0.35 * (0.75 + 0.25 * vnoise(vec2(uT * 0.8, 3.0)));',
+// faint interior reflection: soft gradient from the upper left, smudges in the wiped patch
+'    col += vec3(0.0095, 0.0100, 0.0115) * smoothstep(1.25, 0.0, length((uv - vec2(0.12, 0.92)) * vec2(1.0, 1.5))) * (1.0 - fog * 0.35);',
+'    col *= 1.0 + wipe * 0.07 * (fbm(rot(uv - uWipe.xy, uWipeRot) * vec2(7.0, 160.0)) - 0.5);',
+'    if (uTreat > 0.5 && uTreat < 1.5) col *= 1.0 + 0.04 * (fbm(uv * vec2(6.0, 90.0) + 2.0) - 0.5);',
+'  } else {',
+// the bare opening after the glass is gone: no fog, no tint, a touch more contrast
+'    col = max(col * 1.07 - vec3(0.0006), 0.0);',
+'  }',
+'  vec3 o = col * uOutScale; if (uEnc > 0.5) o = sqrt(max(o, vec3(0.0)));',
+'  gl_FragColor = vec4(o, 1.0);',
+'}'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  shards: edges by fresnel + specular catches, refracted frozen pane  *
+ * ------------------------------------------------------------------ */
+var VS_SHARD = [
+'attribute vec3 aPos, aNrm, aVel; attribute vec2 aUV; attribute float aEdge, aLoose;',
+'uniform mat4 uVP;',
+'varying vec3 vWorld, vN, vVel; varying vec2 vUV; varying float vEdge, vLoose;',
+'void main(){ vWorld = aPos; vN = aNrm; vVel = aVel; vUV = aUV; vEdge = aEdge; vLoose = aLoose; gl_Position = uVP * vec4(aPos, 1.0); }'].join('\n');
+var FS_SHARD = GLSL_COMMON + '\n' + [
+'uniform sampler2D uPane; uniform vec3 uCamPos, uLightPos, uLight2Dir, uHazeCol;',
+'uniform float uPaneScale, uFocusZ, uDofK, uHazeK, uHazeD0, uOutScale, uHasMip, uKey, uLeak, uEnc, uCamDist;',
+'varying vec3 vWorld, vN, vVel; varying vec2 vUV; varying float vEdge, vLoose;',
+// vLoose (per piece): 0 = it still sits in the pane and must look exactly like it; 1 = a free shard of glass.
+'void main(){',
+'  vec3 V = normalize(uCamPos - vWorld); vec3 N = normalize(vN); if (dot(N, V) < 0.0) N = -N;',
+'  float NdV = max(dot(N, V), 0.0);',
+'  float lo = vLoose, l2 = lo * lo; float F = (0.04 + 0.96 * pow(1.0 - NdV, 5.0)) * l2;',
+'  float dz = abs(vWorld.z - uFocusZ); float blur = clamp(dz * uDofK, 0.0, 5.0);',
+'  vec2 ruv = vUV + N.xy * 0.022 * (0.35 + 0.65 * vEdge) * l2;',
+'  vec3 img = texture2D(uPane, ruv, blur * uHasMip).rgb; if (uEnc > 0.5) img *= img; img *= uPaneScale;',
+'  img *= mix(vec3(1.0), vec3(0.86, 0.90, 0.95) * (1.0 - vEdge * 0.38), l2);',
+'  vec3 L = normalize(uLightPos - vWorld); vec3 Hh = normalize(L + V); float sp = max(dot(N, Hh), 0.0);',
+'  float spec = (pow(sp, 240.0) * 1.6 + pow(sp, 28.0) * 0.05) * uKey;',
+'  vec3 L2 = normalize(uLight2Dir); vec3 H2 = normalize(L2 + V); float sp2 = max(dot(N, H2), 0.0);',
+'  spec += (pow(sp2, 170.0) * 0.9 + pow(sp2, 18.0) * 0.03) * 0.55 * uKey;',
+'  spec *= l2 * l2;',
+// a catch on a piece close to the lens would fill the frame with white: it fades with nearness, and is soft-capped
+'  float dist = length(uCamPos - vWorld); spec *= mix(0.10, 1.0, smoothstep(0.25, 0.80, dist / uCamDist));',
+'  spec = spec / (1.0 + spec * 0.55);',
+'  vec3 Rr = reflect(-V, N);',
+'  vec3 env = mix(vec3(0.0035, 0.004, 0.0055), vec3(0.028, 0.030, 0.036), smoothstep(-0.3, 0.9, Rr.y)) * (0.6 + 0.4 * uKey);',
+'  float Fe = min(1.0, F * (1.0 + vEdge * 1.6));',
+'  vec3 col = img * (1.0 - Fe) + env * Fe + spec * vec3(0.85, 0.9, 1.0) * (0.55 + 0.45 * vEdge);',
+'  float smudge = 0.80 + 0.40 * fbm(vUV * 9.0 + 2.0);',
+'  col += vec3(0.006, 0.0065, 0.008) * (0.3 + 0.7 * NdV) * lo * smudge;',
+'  col = mix(col, uHazeCol, (1.0 - exp(-max(dist - uHazeD0, 0.0) * uHazeK)) * lo);',
+// before the tone map: nothing on a piece goes past a soft ceiling
+'  float lu = luma(col); if (lu > 1.1) col *= (1.1 + (lu - 1.1) / (1.0 + (lu - 1.1) * 2.0)) / lu;',
+'  float speed = length(vVel);',
+// translucent glass: the interior lets most of what is behind through; edges and catches stay solid
+'  float trans = 0.58 + 0.42 * clamp(Fe * 1.5 + spec, 0.0, 1.0);',
+'  col += vec3(0.55, 0.62, 0.80) * smoothstep(0.72, 1.0, vEdge) * uLeak;',
+'  float alpha = mix(1.0, trans, l2) * (1.0 - smoothstep(0.5, 1.0, vEdge) * clamp(blur * 0.22, 0.0, 0.8));',
+'  alpha *= 1.0 - clamp(speed * 0.05, 0.0, 0.6);',
+'  gl_FragColor = vec4(col * uOutScale, alpha);',
+'}'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  dust: soft point sprites, defocus with depth                        *
+ * ------------------------------------------------------------------ */
+// the window frame: a dark painted band around the opening, a little in front of the glass, world-fixed (it moves on
+// the screen with the camera, as the room does). Only a soft rim on its inner bevel catches anything.
+var VS_FRAME = [
+'attribute vec3 aPos; attribute float aD; attribute vec2 aN; uniform mat4 uVP;',
+'varying float vD; varying vec2 vN; varying vec3 vW;',
+'void main(){ vD = aD; vN = aN; vW = aPos; gl_Position = uVP * vec4(aPos, 1.0); }'].join('\n');
+var FS_FRAME = GLSL_COMMON + '\n' + [
+'varying float vD; varying vec2 vN; varying vec3 vW; uniform float uTh, uOutScale;',
+'void main(){',
+'  float g = fbm(vW.xy * vec2(40.0, 9.0) + 3.0);',
+'  vec3 base = vec3(0.0024, 0.0024, 0.0028) * (0.75 + 0.5 * g);',
+'  float rim = exp(-vD / (uTh * 0.26)); float facing = 0.55 + 0.45 * dot(vN, normalize(vec2(0.35, 0.85)));',
+'  vec3 col = base + vec3(0.055, 0.056, 0.062) * rim * facing * (0.8 + 0.2 * g);',
+'  gl_FragColor = vec4(col * uOutScale, 1.0); }'].join('\n');
+var VS_DUST = [
+'attribute vec3 aPos; attribute vec2 aAttr;',
+'uniform mat4 uVP; uniform float uPtScale, uFocusZ, uDofK;',
+'varying float vA, vBlur;',
+'void main(){ vec4 cp = uVP * vec4(aPos, 1.0); gl_Position = cp;',
+'  float dz = abs(aPos.z - uFocusZ); vBlur = clamp(dz * uDofK * 0.6, 0.0, 2.0);',
+'  gl_PointSize = clamp(aAttr.x * uPtScale / max(cp.w, 0.05) * (1.0 + vBlur * 0.7), 1.0, 72.0);',
+'  vA = aAttr.y / (1.0 + vBlur * vBlur * 1.8); }'].join('\n');
+var FS_DUST = [
+'varying float vA, vBlur; uniform vec3 uCol; uniform float uOutScale;',
+'void main(){ vec2 q = gl_PointCoord - 0.5; float r2 = dot(q, q) * 4.0;',
+'  float d = exp(-r2 * (2.6 + 2.4 / (1.0 + vBlur))) * (1.0 - smoothstep(0.55, 1.0, r2));',
+'  gl_FragColor = vec4(uCol * d * vA * uOutScale, 1.0); }'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  fluid (stable fluids, low res). Manual bilinear; PACKED = RGBA8     *
+ * ------------------------------------------------------------------ */
+var FLUID_COMMON = [
+'varying vec2 vUV; uniform vec2 uTexel; uniform float uAsp;',
+'#define VMAX 4.0',
+'#ifdef PACKED',
+'vec2 dec(vec4 c){ return (vec2(c.r + c.g / 255.0, c.b + c.a / 255.0) * 2.0 - 1.0) * VMAX; }',
+'vec4 enc(vec2 v){ vec2 n = clamp(v / VMAX * 0.5 + 0.5, 0.0, 1.0); vec2 hi = floor(n * 255.0) / 255.0; vec2 lo = fract(n * 255.0); return vec4(hi.x, lo.x, hi.y, lo.y); }',
+'#else',
+'vec2 dec(vec4 c){ return c.xy; } vec4 enc(vec2 v){ return vec4(v, 0.0, 1.0); }',
+'#endif',
+'vec2 S(sampler2D t, vec2 uv){ return dec(texture2D(t, uv)); }',
+'vec2 bil(sampler2D t, vec2 uv){ vec2 st = uv / uTexel - 0.5; vec2 i = floor(st), f = fract(st); vec2 b = (i + 0.5) * uTexel;',
+'  vec2 a = S(t, b), bb = S(t, b + vec2(uTexel.x, 0.0)), c = S(t, b + vec2(0.0, uTexel.y)), d = S(t, b + uTexel);',
+'  return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y); }',
+'float bilR(sampler2D t, vec2 uv){ vec2 st = uv / uTexel - 0.5; vec2 i = floor(st), f = fract(st); vec2 b = (i + 0.5) * uTexel;',
+'  float a = texture2D(t, b).r, bb = texture2D(t, b + vec2(uTexel.x, 0.0)).r, c = texture2D(t, b + vec2(0.0, uTexel.y)).r, d = texture2D(t, b + uTexel).r;',
+'  return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y); }',
+'float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }',
+'float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*f*(f*(f*6.0-15.0)+10.0);',
+'  return mix(mix(hash12(i), hash12(i+vec2(1,0)), u.x), mix(hash12(i+vec2(0,1)), hash12(i+vec2(1,1)), u.x), u.y); }',
+'vec2 curlNoise(vec2 p){ float e = 0.02; float n1 = vnoise(p + vec2(0.0, e)), n2 = vnoise(p - vec2(0.0, e)), n3 = vnoise(p + vec2(e, 0.0)), n4 = vnoise(p - vec2(e, 0.0));',
+'  return vec2((n1 - n2), -(n3 - n4)) / (2.0 * e); }'
+].join('\n');
+var FS_F_ADVECT = FLUID_COMMON + [
+'uniform sampler2D uVel; uniform float uDt, uDiss;',
+'void main(){ vec2 v = bil(uVel, vUV); vec2 back = vUV - uDt * v / vec2(uAsp, 1.0);',
+'  gl_FragColor = enc(bil(uVel, back) * uDiss); }'].join('\n');
+var FS_F_SPLAT = FLUID_COMMON + [
+'uniform sampler2D uVel; uniform vec2 uP0, uP1, uForce; uniform float uRad, uDt, uAmb, uT, uOn;',
+'void main(){ vec2 v = bil(uVel, vUV); vec2 p = vUV * vec2(uAsp, 1.0);',
+'  vec2 a = uP0 * vec2(uAsp, 1.0), b = uP1 * vec2(uAsp, 1.0); vec2 ab = b - a; float h = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);',
+'  float d = length(p - a - ab * h); float g = exp(-d * d / (uRad * uRad));',
+'  v += uForce * g * uOn;',
+'  v += curlNoise(p * 1.7 + vec2(uT * 0.03, -uT * 0.021)) * uAmb * uDt;',
+'  gl_FragColor = enc(v); }'].join('\n');
+var FS_F_CURL = FLUID_COMMON + [
+'uniform sampler2D uVel;',
+'void main(){ vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);',
+'  float L = S(uVel, vUV - dx).y, R = S(uVel, vUV + dx).y, B = S(uVel, vUV - dy).x, T = S(uVel, vUV + dy).x;',
+'  float c = (R - L) / (2.0 * uTexel.x * uAsp) - (T - B) / (2.0 * uTexel.y);',
+'  gl_FragColor = enc(vec2(c, 0.0)); }'].join('\n');
+var FS_F_VORT = FLUID_COMMON + [
+'uniform sampler2D uVel, uCurl; uniform float uEps, uDt;',
+'void main(){ vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);',
+'  float L = S(uCurl, vUV - dx).x, R = S(uCurl, vUV + dx).x, B = S(uCurl, vUV - dy).x, T = S(uCurl, vUV + dy).x, C = S(uCurl, vUV).x;',
+'  vec2 f = vec2(abs(T) - abs(B), abs(R) - abs(L)) * 0.5; f /= length(f) + 1e-5; f *= uEps * C * vec2(1.0, -1.0);',
+'  vec2 v = S(uVel, vUV) + f * uDt; gl_FragColor = enc(v); }'].join('\n');
+var FS_F_DIV = FLUID_COMMON + [
+'uniform sampler2D uVel;',
+'void main(){ vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);',
+'  float L = S(uVel, vUV - dx).x, R = S(uVel, vUV + dx).x, B = S(uVel, vUV - dy).y, T = S(uVel, vUV + dy).y;',
+'  float d = (R - L) / (2.0 * uTexel.x * uAsp) + (T - B) / (2.0 * uTexel.y);',
+'  gl_FragColor = enc(vec2(d, 0.0)); }'].join('\n');
+var FS_F_PRESS = FLUID_COMMON + [
+'uniform sampler2D uPress, uDiv;',
+'void main(){ vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);',
+'  float L = S(uPress, vUV - dx).x, R = S(uPress, vUV + dx).x, B = S(uPress, vUV - dy).x, T = S(uPress, vUV + dy).x;',
+'  float h2 = uTexel.x * uAsp * uTexel.y;',
+'  float p = (L + R + B + T - S(uDiv, vUV).x * h2) * 0.25; gl_FragColor = enc(vec2(p, 0.0)); }'].join('\n');
+var FS_F_GRAD = FLUID_COMMON + [
+'uniform sampler2D uPress, uVel;',
+'void main(){ vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);',
+'  float L = S(uPress, vUV - dx).x, R = S(uPress, vUV + dx).x, B = S(uPress, vUV - dy).x, T = S(uPress, vUV + dy).x;',
+'  vec2 v = S(uVel, vUV) - vec2((R - L) / (2.0 * uTexel.x * uAsp), (T - B) / (2.0 * uTexel.y));',
+'  v *= min(1.0, 3.2 / max(length(v), 1e-6));',
+'  gl_FragColor = enc(v); }'].join('\n');
+var FS_F_DYE = FLUID_COMMON + [
+'uniform sampler2D uVel, uDye, uDye0; uniform float uDt, uDiss, uThin, uT, uHeal;',
+'void main(){ vec2 v = bil(uVel, vUV); vec2 p = vUV * vec2(uAsp, 1.0);',
+'  vec2 dx = vec2(uTexel.x, 0.0), dy = vec2(0.0, uTexel.y);',
+'  vec2 vL = S(uVel, vUV - dx), vR = S(uVel, vUV + dx), vB = S(uVel, vUV - dy), vT = S(uVel, vUV + dy);',
+'  float strain = (length(vR - vL) + length(vT - vB)) / (2.0 * uTexel.y);',
+'  vec2 jit = curlNoise(p * 9.0 + vec2(uT * 0.11, 3.0)) * 0.0012 * (0.3 + min(length(v), 1.5));',
+'  vec2 back = vUV - (uDt * v / vec2(uAsp, 1.0)) + jit;',
+'  float d = bilR(uDye, back);',
+'  d *= exp(-uDt * (uDiss + uThin * max(0.0, strain - 3.0)));',
+'  d += (texture2D(uDye0, vUV).r - d) * (1.0 - exp(-uDt * uHeal));',
+'  gl_FragColor = vec4(d, 0.0, 0.0, 1.0); }'].join('\n');
+var FS_F_INIT = FLUID_COMMON + [
+'uniform float uSeed;',
+'void main(){ vec2 p = vUV * vec2(uAsp, 1.0) + uSeed;',
+'  float n = vnoise(p * 2.3) * 0.55 + vnoise(p * 4.9 + 7.0) * 0.3 + vnoise(p * 10.0 + 3.0) * 0.15;',
+'  float d = clamp((n - 0.32) * 2.2, 0.0, 1.0) * (0.55 + 0.45 * vnoise(p * 7.0 + 11.0));',
+'  d *= smoothstep(0.0, 0.25, vUV.x) * smoothstep(1.0, 0.75, vUV.x) * smoothstep(0.0, 0.2, vUV.y) * smoothstep(1.0, 0.8, vUV.y);',
+'  gl_FragColor = vec4(d, 0.0, 0.0, 1.0); }'].join('\n');
+var FS_F_PACK = FLUID_COMMON + [
+'uniform sampler2D uVel;',
+'void main(){ vec2 v = bil(uVel, vUV); vec2 n = clamp(v / VMAX * 0.5 + 0.5, 0.0, 1.0);',
+'  vec2 hi = floor(n * 255.0) / 255.0; vec2 lo = fract(n * 255.0); gl_FragColor = vec4(hi.x, lo.x, hi.y, lo.y); }'].join('\n');
+var FS_F_ZERO = FLUID_COMMON + 'void main(){ gl_FragColor = enc(vec2(0.0)); }';
+
+/* ------------------------------------------------------------------ *
+ *  void haze: dye field rendered as soft gradients (bicubic) + detail  *
+ * ------------------------------------------------------------------ */
+var FS_HAZE = GLSL_COMMON + '\n' + [
+'varying vec2 vUV; uniform sampler2D uDye; uniform vec2 uTexel; uniform float uGain, uT, uOutScale, uAsp; uniform vec3 uCol;',
+'float w0(float a){ return (1.0/6.0)*(a*(a*(-a+3.0)-3.0)+1.0); } float w1(float a){ return (1.0/6.0)*(a*a*(3.0*a-6.0)+4.0); }',
+'float w2(float a){ return (1.0/6.0)*(a*(a*(-3.0*a+3.0)+3.0)+1.0); } float w3(float a){ return (1.0/6.0)*(a*a*a); }',
+'float bicubic(vec2 uv){ vec2 st = uv / uTexel - 0.5; vec2 i = floor(st), f = fract(st); float s = 0.0;',
+'  float wx[4]; float wy[4]; wx[0]=w0(f.x); wx[1]=w1(f.x); wx[2]=w2(f.x); wx[3]=w3(f.x); wy[0]=w0(f.y); wy[1]=w1(f.y); wy[2]=w2(f.y); wy[3]=w3(f.y);',
+'  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++){ vec2 c = (i + vec2(float(x) - 1.0, float(y) - 1.0) + 0.5) * uTexel; s += texture2D(uDye, c).r * wx[x] * wy[y]; }',
+'  return s; }',
+'void main(){ float d = bicubic(vUV); vec2 p = vUV * vec2(uAsp, 1.0);',
+'  float det = 0.80 + 0.40 * fbm(p * 14.0 + vec2(uT * 0.013, -uT * 0.009)) + 0.12 * (vnoise(p * 60.0 + uT * 0.05) - 0.5);',
+'  d = d * det;',
+'  float vign = smoothstep(0.0, 0.35, vUV.x) * smoothstep(1.0, 0.65, vUV.x) * smoothstep(0.0, 0.3, vUV.y) * smoothstep(1.0, 0.7, vUV.y);',
+'  gl_FragColor = vec4(uCol * d * uGain * (0.4 + 0.6 * vign) * uOutScale, 1.0); }'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  bloom + final post                                                  *
+ * ------------------------------------------------------------------ */
+var FS_DOWN = GLSL_COMMON + '\n' + [
+'varying vec2 vUV; uniform sampler2D uTex; uniform vec2 uTexel; uniform float uThr, uInScale, uOutScale, uFirst;',
+'void main(){ vec3 c = texture2D(uTex, vUV).rgb * 4.0 + texture2D(uTex, vUV + uTexel * vec2(-1.0, -1.0)).rgb + texture2D(uTex, vUV + uTexel * vec2(1.0, -1.0)).rgb',
+'   + texture2D(uTex, vUV + uTexel * vec2(-1.0, 1.0)).rgb + texture2D(uTex, vUV + uTexel * vec2(1.0, 1.0)).rgb; c *= uInScale / 8.0;',
+'  if (uFirst > 0.5){ float l = luma(c); c *= smoothstep(uThr * 0.5, uThr * 1.6, l); }',
+'  gl_FragColor = vec4(c * uOutScale, 1.0); }'].join('\n');
+var FS_BLUR = [
+'varying vec2 vUV; uniform sampler2D uTex; uniform vec2 uDir;',
+'void main(){ vec3 c = texture2D(uTex, vUV).rgb * 0.2270;',
+'  c += (texture2D(uTex, vUV + uDir * 1.0).rgb + texture2D(uTex, vUV - uDir * 1.0).rgb) * 0.1945;',
+'  c += (texture2D(uTex, vUV + uDir * 2.0).rgb + texture2D(uTex, vUV - uDir * 2.0).rgb) * 0.1216;',
+'  c += (texture2D(uTex, vUV + uDir * 3.0).rgb + texture2D(uTex, vUV - uDir * 3.0).rgb) * 0.0540;',
+'  c += (texture2D(uTex, vUV + uDir * 4.0).rgb + texture2D(uTex, vUV - uDir * 4.0).rgb) * 0.0162;',
+'  gl_FragColor = vec4(c, 1.0); }'].join('\n');
+var FS_POST = GLSL_COMMON + '\n' + [
+'varying vec2 vUV; uniform sampler2D uScene, uB0, uB1, uB2; uniform vec2 uRes;',
+'uniform float uCA, uFlash, uGrain, uFrame, uExposure, uBlack, uInScale, uBloom; uniform vec3 uFlashCol, uAccent;',
+'void main(){ vec2 uv = vUV; vec2 c = uv - 0.5; float r2 = dot(c, c);',
+'  vec2 ca = c * uCA * (0.4 + r2 * 2.4);',
+'  vec3 col; col.r = texture2D(uScene, uv + ca).r; col.g = texture2D(uScene, uv).g; col.b = texture2D(uScene, uv - ca).b; col *= uInScale;',
+'  vec3 b2 = texture2D(uB2, uv).rgb; b2 = mix(b2, b2 * normalize(uAccent + 0.35) * 1.2, 0.10);',
+'  vec3 bl = (texture2D(uB0, uv).rgb * 0.55 + texture2D(uB1, uv).rgb * 0.40 + b2 * 0.45) * uInScale;',
+'  col += bl * uBloom;',
+'  col *= 1.0 + uFlash * 2.2; col += uFlashCol * uFlash * 0.12;',
+'  col *= uExposure;',
+'  float v = 1.0 - smoothstep(0.10, 1.25, length(c * vec2(1.0, 1.18)) * 1.3); v = pow(v, 1.35);',
+'  col *= mix(0.22, 1.0, v);',
+'  col = aces(col);',
+'  float g = hash12(gl_FragCoord.xy + vec2(mod(uFrame, 977.0) * 7.13, mod(uFrame, 613.0) * 3.71)) - 0.5;',
+'  col += g * uGrain * (0.55 + 0.45 * (1.0 - luma(col)));',
+'  col = max(col, 0.0) * (1.0 - uBlack);',
+'  gl_FragColor = vec4(toSRGB(col), 1.0); }'].join('\n');
+
+/* ------------------------------------------------------------------ *
+ *  programs                                                            *
+ * ------------------------------------------------------------------ */
+var P = {};
+P.city  = makeProgram(VS_QUAD, FS_CITY);
+P.crack = makeProgram(VS_CRACK, FS_CRACK);
+P.pane  = makeProgram(VS_PANE, FS_PANE);
+P.shard = makeProgram(VS_SHARD, FS_SHARD);
+P.dust  = makeProgram(VS_DUST, FS_DUST);
+P.frame = makeProgram(VS_FRAME, FS_FRAME);
+P.haze  = makeProgram(VS_QUAD, FS_HAZE);
+P.down  = makeProgram(VS_QUAD, FS_DOWN);
+P.blur  = makeProgram(VS_QUAD, FS_BLUR);
+P.post  = makeProgram(VS_QUAD, FS_POST);
+var FDEF = HDR ? '' : '#define PACKED\n';
+P.fAdvect = makeProgram(VS_QUAD, FDEF + FS_F_ADVECT);
+P.fSplat  = makeProgram(VS_QUAD, FDEF + FS_F_SPLAT);
+P.fCurl   = makeProgram(VS_QUAD, FDEF + FS_F_CURL);
+P.fVort   = makeProgram(VS_QUAD, FDEF + FS_F_VORT);
+P.fDiv    = makeProgram(VS_QUAD, FDEF + FS_F_DIV);
+P.fPress  = makeProgram(VS_QUAD, FDEF + FS_F_PRESS);
+P.fGrad   = makeProgram(VS_QUAD, FDEF + FS_F_GRAD);
+P.fDye    = makeProgram(VS_QUAD, FDEF + FS_F_DYE);
+P.fInit   = makeProgram(VS_QUAD, FDEF + FS_F_INIT);
+P.fPack   = makeProgram(VS_QUAD, FDEF + FS_F_PACK);
+P.fZero   = makeProgram(VS_QUAD, FDEF + FS_F_ZERO);
+
+/* ------------------------------------------------------------------ *
+ *  pane geometry, cracks                                                *
+ * ------------------------------------------------------------------ */
+var PW = 1.0, PH = 0.6;                       // pane half extents, world units
+var paneBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, paneBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-PW, -PH, PW, -PH, -PW, PH, -PW, PH, PW, -PH, PW, PH]), gl.STATIC_DRAW);
+var toUV = function(x, y){ return [(x + PW) / (2 * PW), (y + PH) / (2 * PH)]; };
+
+// crack segments, all in pane uv, times in crack-time CT (see clock)
+var cracks = { segs: [], buf: gl.createBuffer(), dirty: false, n: 0 };
+var SEG_W = 1.0;   // weight of the segments added next (tap cracks 1.4, network 1.0)
+function addSeg(ax, ay, bx, by, t0, dur){ cracks.segs.push(ax, ay, bx, by, t0, dur, SEG_W); cracks.dirty = true; }
+function uploadCracks(){
+  var n = cracks.segs.length / 7, data = new Float32Array(n * 6 * 9), o = 0, s = cracks.segs;
+  var CORN = [0, -1, 1, -1, 0, 1, 0, 1, 1, -1, 1, 1];
+  for (var i = 0; i < n; i++){ var b = i * 7;
+    for (var v = 0; v < 6; v++){ data[o++] = s[b]; data[o++] = s[b + 1]; data[o++] = s[b + 2]; data[o++] = s[b + 3]; data[o++] = s[b + 4]; data[o++] = s[b + 5]; data[o++] = CORN[v * 2]; data[o++] = CORN[v * 2 + 1]; data[o++] = s[b + 6]; } }
+  gl.bindBuffer(gl.ARRAY_BUFFER, cracks.buf); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  cracks.n = n; cracks.dirty = false;
+}
+// ---- taps: chip (tap 1), star (tap 2 and later), in pane uv; ct = crack time now ----
+// every tap crack is also kept as a record (ST.stars) so the spreading network can connect to it.
+var uvToPane = function(u, v){ return [u * 2 * PW - PW, v * 2 * PH - PH]; };
+function starRec(u, v){ return { uv: [u, v], p: uvToPane(u, v), spokes: [], polys: [] }; }
+// one spoke: pieces chained outward from (u,v), each growing linearly after the previous; records tip + polyline
+function spoke(star, u, v, ang, L, pieces, t, g){
+  var asp = PW / PH, px = u, py = v, rem = L, pts = [[u, v]];
+  for (var k = 0; k < pieces; k++){ var l = (k === pieces - 1) ? rem : rem * (0.35 + g() * 0.35), dur = 0.03 + l * 0.8;
+    var nx = px + Math.cos(ang) * l / asp, ny = py + Math.sin(ang) * l; addSeg(px, py, nx, ny, t, dur); t += dur * 0.85; rem -= l; px = nx; py = ny; pts.push([nx, ny]); ang += (g() - 0.5) * 0.9; }
+  star.polys.push(pts); star.spokes.push({ tip: [px, py], ang: ang, len: L, dead: false });
+}
+function starRings(star, u, v, ct, g, scale, rings){ var asp = PW / PH;
+  for (var r = 0; r < rings; r++){ var rad = (0.018 + g() * 0.025) * scale, start = g() * 6.283, span = 1.0 + g() * 1.5, steps = 4 + Math.floor(span * 3), t0 = ct + 0.09 + g() * 0.08, pts = [];
+    for (var s = 0; s <= steps; s++){ var aa = start + span * s / steps, rr = rad * (1 + (g() - 0.5) * 0.25); pts.push([u + Math.cos(aa) * rr / asp, v + Math.sin(aa) * rr]); }
+    for (s = 0; s < steps; s++) addSeg(pts[s][0], pts[s][1], pts[s + 1][0], pts[s + 1][1], t0 + s * 0.028, 0.06);
+    star.polys.push(pts); }
+}
+function crackChip(u, v, ct, g){
+  SEG_W = 1.45; var star = starRec(u, v), n = 4 + Math.floor(g() * 3), a0 = g() * 6.283;
+  for (var i = 0; i < n; i++){ var a = a0 + i * 6.283 / n + (g() - 0.5) * 0.9, L = 0.020 + g() * 0.044; spoke(star, u, v, a, L, 2, ct + g() * 0.04, g); }
+  SEG_W = 1.0; ST.stars.push(star); return star;
+}
+function crackStar(u, v, ct, g, scale){
+  SEG_W = 1.45; var star = starRec(u, v), n = 7 + Math.floor(g() * 3), a0 = g() * 6.283;
+  for (var i = 0; i < n; i++){ var a = a0 + i * 6.283 / n + (g() - 0.5) * 0.5, L = (0.035 + g() * 0.05) * scale; spoke(star, u, v, a, L, 2 + Math.floor(g() * 2), ct + g() * 0.05, g); }
+  starRings(star, u, v, ct, g, scale, 1 + Math.floor(g() * 2));
+  SEG_W = 1.0; ST.stars.push(star); return star;
+}
+// tap 2 near an earlier tap: the same cracks run on from their tips, one new spoke, one partial ring
+function crackExtend(star, ct, g){
+  SEG_W = 1.45; var sp = star.spokes.slice(), i;
+  for (i = 0; i < sp.length; i++){ var s = sp[i]; if (s.dead) continue; s.dead = true; spoke(star, s.tip[0], s.tip[1], s.ang + (g() - 0.5) * 0.5, s.len * (1.6 + g() * 0.8), 2, ct + g() * 0.05, g); }
+  spoke(star, star.uv[0], star.uv[1], g() * 6.283, 0.03 + g() * 0.03, 2, ct + 0.03, g);
+  starRings(star, star.uv[0], star.uv[1], ct, g, 1.0, 1); SEG_W = 1.0;
+}
+function nearStar(u, v){ for (var i = 0; i < ST.stars.length; i++){ var s = ST.stars[i]; if (Math.hypot((s.uv[0] - u) * (PW / PH), s.uv[1] - v) < 0.08) return s; } return null; }
+
+/* ------------------------------------------------------------------ *
+ *  fracture: the crack network. Radials run out from the impact point *
+ *  behind a decelerating front; rings close the cells densely near it  *
+ *  and only here and there further out, where tilted cross cracks and  *
+ *  forks take over. Everything is one planar graph in pane world       *
+ *  coordinates; its faces are the shards. Times: seconds after tap 3.  *
+ * ------------------------------------------------------------------ */
+function clipPoly(poly, px, py, nx, ny){   // keep side where dot(p - (px,py), n) <= 0
+  var out = [], n = poly.length;
+  for (var i = 0; i < n; i++){ var a = poly[i], b = poly[(i + 1) % n];
+    var da = (a[0] - px) * nx + (a[1] - py) * ny, db = (b[0] - px) * nx + (b[1] - py) * ny;
+    if (da <= 0) out.push(a);
+    if ((da <= 0) !== (db <= 0)){ var t = da / (da - db); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]); } }
+  return out;
+}
+function polyArea(p){ var a = 0; for (var i = 0, n = p.length; i < n; i++){ var j = (i + 1) % n; a += p[i][0] * p[j][1] - p[j][0] * p[i][1]; } return a * 0.5; }
+function polyCentroid(p){ var cx = 0, cy = 0, A = 0; for (var i = 0, n = p.length; i < n; i++){ var j = (i + 1) % n; var f = p[i][0] * p[j][1] - p[j][0] * p[i][1]; cx += (p[i][0] + p[j][0]) * f; cy += (p[i][1] + p[j][1]) * f; A += f; } A *= 0.5; if (Math.abs(A) < 1e-12) return [p[0][0], p[0][1]]; return [cx / (6 * A), cy / (6 * A)]; }
+function qkey(x, y){ return Math.round(x * 20000) + ',' + Math.round(y * 20000); }
+var NET_INNER = 0.45;      // rings are dense inside this radius of the impact
+var EDGE_EPS = 1e-7;
+function onBorder(p){ return Math.abs(Math.abs(p[0]) - PW) < EDGE_EPS || Math.abs(Math.abs(p[1]) - PH) < EDGE_EPS; }
+
+function buildNetwork(P3, stars, tier){
+  var g = rngFract, tm0 = performance.now(), i, k, j;
+  var NR = tier >= 600 ? 14 : tier >= 400 ? 12 : 10;
+  var WMAX = tier >= 600 ? 0.13 : tier >= 400 ? 0.17 : 0.21;
+  var T_SPREAD = R(g, 2.4, 2.75);
+  var RFAR = 0; [[-PW, -PH], [PW, -PH], [PW, PH], [-PW, PH]].forEach(function(c){ RFAR = Math.max(RFAR, Math.hypot(c[0] - P3[0], c[1] - P3[1])); });
+  // every sector has its own ring sequence (ratio 1.2-1.6): the rings of neighbouring sectors never line up into a target
+  var mkSeq = function(){ var ratio = R(g, 1.2, 1.6), rr = []; for (var r = 0.045 * R(g, 0.85, 1.15); r < RFAR * 1.08; r *= ratio * (1 + 0.08 * (2 * g() - 1))) rr.push(r); rr.push(r); return rr; };
+  // the front: F(t) = RFAR * E(t / T_SPREAD). E accelerates: the cracks creep after the tap and reach the edges at full speed
+  var E = function(u){ u = clamp(u, 0, 1); return 0.14 * u + 0.86 * 2 * ss(0.5 * u); };
+  var Ed = function(u){ u = clamp(u, 0, 1); var x = 0.5 * u; return 0.14 + 0.86 * 30 * x * x * (1 - x) * (1 - x); };   // dE/du
+  var Finv = function(r){ var u = clamp(r / RFAR, 0, 1), lo = 0, hi = 1; for (var q = 0; q < 36; q++){ var mid = (lo + hi) * 0.5; if (E(mid) < u) lo = mid; else hi = mid; } return (lo + hi) * 0.5 * T_SPREAD; };
+  // fraction of the pane inside radius r of the impact (for the drone: pitch and filter follow the covered fraction)
+  var covTab = new Float32Array(65); (function(){ var cnt = new Int32Array(65), tot = 0; for (var yy = 0; yy < 24; yy++) for (var xx = 0; xx < 40; xx++){ var px = -PW + (xx + 0.5) / 40 * 2 * PW, py = -PH + (yy + 0.5) / 24 * 2 * PH, rr = Math.hypot(px - P3[0], py - P3[1]) / RFAR; tot++; for (var b = Math.min(64, Math.ceil(rr * 64)); b <= 64; b++) cnt[b]++; } for (var b2 = 0; b2 <= 64; b2++) covTab[b2] = cnt[b2] / tot; })();
+  // ---- graph ----
+  var verts = [], vmap = {}, edges = [];
+  var vtx = function(x, y){ var kq = qkey(x, y), id = vmap[kq]; if (id === undefined){ id = verts.length; vmap[kq] = id; verts.push([x, y]); } return id; };
+  var edge = function(a, b, t0, dur, kind){ if (a === b) return null; var e = { a: a, b: b, t0: t0, dur: Math.max(dur, 0.012), kind: kind, dead: false }; edges.push(e); return e; };
+  var clipSeg = function(ax, ay, bx, by){ var t0 = 0, t1 = 1, dx = bx - ax, dy = by - ay;
+    var pass = function(p, q){ if (p === 0) return q >= 0; var t = q / p; if (p < 0){ if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } return true; };
+    if (!pass(-dx, ax + PW) || !pass(dx, PW - ax) || !pass(-dy, ay + PH) || !pass(dy, PH - ay)) return null; return [t0, t1]; };
+  var snap = function(p){ if (Math.abs(Math.abs(p[0]) - PW) < 1e-6) p[0] = p[0] < 0 ? -PW : PW; if (Math.abs(Math.abs(p[1]) - PH) < 1e-6) p[1] = p[1] < 0 ? -PH : PH; return p; };
+  // polyline with a time per point; clipped to the pane; returns {exit: side or -1, tExit, vids}
+  var kinkPoly = function(pts, tt){ var op = [pts[0]], ot = [tt[0]];
+    for (var q = 0; q + 1 < pts.length; q++){ var a = pts[q], b = pts[q + 1], L = Math.hypot(b[0] - a[0], b[1] - a[1]), n = L > 0.045 ? Math.max(1, Math.round(L / R(g, 0.02, 0.04))) : 1;
+      var nx = -(b[1] - a[1]) / (L + 1e-9), ny = (b[0] - a[0]) / (L + 1e-9), sgn = g() < 0.5 ? -1 : 1;
+      for (var m = 1; m < n; m++){ var f = m / n, o = sgn * R(g, 0.0012, 0.0035); if (g() < 0.5) sgn = -sgn; op.push([a[0] + (b[0] - a[0]) * f + nx * o, a[1] + (b[1] - a[1]) * f + ny * o]); ot.push(tt[q] + (tt[q + 1] - tt[q]) * f); }
+      op.push(b); ot.push(tt[q + 1]); }
+    return [op, ot]; };
+  var emitPoly = function(pts, tt, kind){ if (kind !== 'star'){ var kp = kinkPoly(pts, tt); pts = kp[0]; tt = kp[1]; }
+    var res = { exit: -1, tExit: 0, vids: [] }, inside0 = Math.abs(pts[0][0]) <= PW + 1e-9 && Math.abs(pts[0][1]) <= PH + 1e-9;
+    if (inside0) res.vids.push(vtx(pts[0][0], pts[0][1]));
+    for (var q = 0; q + 1 < pts.length; q++){ var a = pts[q], b = pts[q + 1], c = clipSeg(a[0], a[1], b[0], b[1]); if (!c){ if (res.vids.length) break; continue; }
+      var pa = c[0] > 0 ? snap([a[0] + (b[0] - a[0]) * c[0], a[1] + (b[1] - a[1]) * c[0]]) : a, pb = c[1] < 1 ? snap([a[0] + (b[0] - a[0]) * c[1], a[1] + (b[1] - a[1]) * c[1]]) : b;
+      var ta = tt[q] + (tt[q + 1] - tt[q]) * c[0], tb = tt[q] + (tt[q + 1] - tt[q]) * c[1];
+      var va = vtx(pa[0], pa[1]), vb = vtx(pb[0], pb[1]); if (!res.vids.length || res.vids[res.vids.length - 1] !== va) res.vids.push(va); res.vids.push(vb);
+      edge(va, vb, ta, tb - ta, kind);
+      if (c[1] < 1){ res.exit = Math.abs(Math.abs(pb[0]) - PW) < 1e-6 ? (pb[0] > 0 ? 1 : 3) : (pb[1] > 0 ? 2 : 0); res.tExit = tb; break; } }
+    return res; };
+  var polar = function(r, a){ return [P3[0] + Math.cos(a) * r, P3[1] + Math.sin(a) * r]; };
+  var polyLen = function(pts){ var L = 0; for (var q = 0; q + 1 < pts.length; q++) L += Math.hypot(pts[q + 1][0] - pts[q][0], pts[q + 1][1] - pts[q][1]); return L; };
+  // ---- radials ----
+  var halfGap = Math.PI / NR, AMP = 0.42 * halfGap, radials = [];
+  var mkRadial = function(angFn, startR, startV, sk, delay, kink){ var rad = { ang: angFn, startR: startR, startV: startV, sk: sk, delay: delay, kink: kink, attach: [], exit: -1, tExit: Infinity };
+    rad.rt = function(r){ return Finv(r) / rad.sk + rad.delay; };
+    radials.push(rad); return rad; };
+  var theta0 = []; for (k = 0; k < NR; k++) theta0.push(6.283185307 * (k + 0.5 + (g() - 0.5) * 0.5) / NR);
+  // each radial wanders (two bounded sines) and bends slowly one way (a quadratic term), never enough to cross its neighbours
+  for (k = 0; k < NR; k++) (function(th){ var a1 = AMP * R(g, 0.35, 0.65), a2 = AMP - a1, w1 = R(g, 1.5, 3.5), w2 = R(g, 5, 9), p1 = g() * 6.283, p2 = g() * 6.283, bend = (g() - 0.5) * 0.56 * halfGap, bumps = [];
+    var fn = function(r){ var rn = r / RFAR, a = th + a1 * Math.sin(r * w1 + p1) + a2 * Math.sin(r * w2 + p2) + bend * rn * rn; for (var q = 0; q < bumps.length; q++){ var b = bumps[q], z = (r - b.r) / b.w; a += b.amp * Math.exp(-z * z); } return a; };
+    var rad = mkRadial(fn, 0, null, R(g, 0.92, 1.08), 0, 0.08 * halfGap); rad.bumps = bumps; rad.root = true; })(theta0[k]);
+  // ---- connections to the tap cracks: the nearest radial bends through the flaw, or a short connector jumps to it ----
+  var connectors = [], starSegs = [];
+  for (i = 0; i < stars.length; i++){ var st = stars[i], sx = st.p[0], sy = st.p[1], ds = Math.hypot(sx - P3[0], sy - P3[1]), as = Math.atan2(sy - P3[1], sx - P3[0]);
+    if (ds > 0.08 && ds < RFAR && Math.abs(sx) < PW && Math.abs(sy) < PH){ var bk = 0, bd = 1e9, bdiff = 0;
+      for (k = 0; k < NR; k++){ var d = as - radials[k].ang(ds); d = Math.atan2(Math.sin(d), Math.cos(d)); if (Math.abs(d) < bd){ bd = Math.abs(d); bk = k; bdiff = d; } }
+      var sv = vtx(sx, sy);
+      if (bd <= 0.18 * halfGap){ radials[bk].bumps.push({ r: ds, w: 0.35 * ds + 0.05, amp: bdiff }); radials[bk].attach.push({ r: ds, v: sv }); }
+      else { radials[bk].attach.push({ r: ds, v: null }); connectors.push({ rad: radials[bk], r: ds, v: sv }); } }
+    for (k = 0; k < st.polys.length; k++){ var pl = st.polys[k], wp = []; for (j = 0; j < pl.length; j++) wp.push(uvToPane(pl[j][0], pl[j][1])); starSegs.push(wp); } }
+  // ---- sectors: rings, cross cracks, forks and branches, ring by ring from the inside ----
+  var sectors = [], M = 0; for (k = 0; k < NR; k++){ var sq = mkSeq(); M = Math.max(M, sq.length); sectors.push({ L: radials[k], R: radials[(k + 1) % NR], off: k === NR - 1 ? 6.283185307 : 0, j0: 0, rr: sq, pIn: R(g, 0.55, 0.70) }); }
+  var nBranch = 0, nRing = 0, nCross = 0;
+  var branchFrom = function(S, startR, startV, tStart){ var L = S.L, Rr = S.R, off = S.off, wb = R(g, 1.5, 4.0), pb = g() * 6.283, amp = R(g, 0.10, 0.26);
+    var fn = function(r){ return lerp(L.ang(r), Rr.ang(r) + off, 0.5 + amp * Math.sin(r * wb + pb)); };
+    var B = mkRadial(fn, startR, startV, L.sk * 1.25, 0, 0); B.delay = tStart - Finv(startR) / B.sk; B.sector = S; B.attach.push({ r: startR * 1.22, v: null });
+    B.kink = 0; nBranch++; return B; };
+  var chordAt = function(S, rL, rR, kind, nk){ var L = S.L, Rr = S.R, aL = L.ang(rL), aR = Rr.ang(rR) + S.off, tL = L.rt(rL), tR = Rr.rt(rR), fromL = tL <= tR;
+    L.attach.push({ r: rL, v: null }); Rr.attach.push({ r: rR, v: null });
+    var pts = [polar(rL, aL)], q;
+    for (q = 1; q <= nk; q++){ var f = (q + (g() - 0.5) * 0.5) / (nk + 1); pts.push(polar(lerp(rL, rR, f) * (1 + (g() - 0.5) * 0.16), lerp(aL, aR, f))); }
+    pts.push(polar(rR, aR)); if (!fromL) pts.reverse();
+    var len = polyLen(pts), t0 = Math.max(tL, tR) + R(g, 0.10, 0.28), dur = 0.06 + len * 0.9, tt = [t0], acc = 0;
+    for (q = 0; q + 1 < pts.length; q++){ acc += Math.hypot(pts[q + 1][0] - pts[q][0], pts[q + 1][1] - pts[q][1]); tt.push(t0 + dur * acc / len); }
+    var res = emitPoly(pts, tt, kind), mi = pts.length >> 1, mid = pts[mi];
+    var midIn = Math.abs(mid[0]) < PW - 1e-6 && Math.abs(mid[1]) < PH - 1e-6 && res.exit < 0;
+    return { midV: midIn ? vtx(mid[0], mid[1]) : -1, midR: Math.hypot(mid[0] - P3[0], mid[1] - P3[1]), tEnd: t0 + dur, len: len }; };
+  var jit = function(r){ return r * (1 + 0.12 * (2 * g() - 1)); };
+  for (j = 0; j < M; j++){
+    var next = [];
+    for (k = 0; k < sectors.length; k++){ var S = sectors[k]; if (j < S.j0 || j >= S.rr.length){ next.push(S); continue; }
+      var Rj = S.rr[j], pRing = lerp(S.pIn, 0.20, ss((Rj - 0.40) / 1.2)), inner = Rj <= NET_INNER, Mj = S.rr.length;
+      var gap = S.R.ang(Rj) + S.off - S.L.ang(Rj), width = Rj * gap, made = null;
+      if (g() < pRing){ made = chordAt(S, jit(Rj), jit(Rj), 'ring', 1 + Math.floor(g() * 3)); nRing++; }
+      else if (!inner && j > 0 && j < Mj - 1 && g() < 0.5){ var rA = Rj * (1 + 0.10 * (2 * g() - 1)), rB = clamp(rA * (1 + (g() - 0.5) * 0.7), S.rr[j - 1] * 1.08, S.rr[j + 1] * 0.92);
+        made = chordAt(S, rA, rB, 'cross', 1 + Math.floor(g() * 2)); nCross++; }
+      if (made && made.midV >= 0 && width > WMAX && j < Mj - 1 && g() < 0.85){ var B = branchFrom(S, made.midR, made.midV, made.tEnd);
+        next.push({ L: S.L, R: B, off: 0, j0: j + 1, rr: S.rr, pIn: S.pIn }); next.push({ L: B, R: S.R, off: S.off, j0: j + 1, rr: S.rr, pIn: S.pIn }); }
+      else if (!made && width > WMAX * 1.4 && j < Mj - 1 && g() < 0.45){ var fromLeft = g() < 0.5, P = fromLeft ? S.L : S.R, r0 = jit(Rj), pv = polar(r0, P.ang(r0) + (fromLeft ? 0 : S.off));
+        if (Math.abs(pv[0]) < PW - 1e-6 && Math.abs(pv[1]) < PH - 1e-6){ var fv = vtx(pv[0], pv[1]); P.attach.push({ r: r0, v: fv }); var B2 = branchFrom(S, r0, fv, P.rt(r0) + 0.05);
+          next.push({ L: S.L, R: B2, off: 0, j0: j + 1, rr: S.rr, pIn: S.pIn }); next.push({ L: B2, R: S.R, off: S.off, j0: j + 1, rr: S.rr, pIn: S.pIn }); } else next.push(S); }
+      else next.push(S); }
+    sectors = next; }
+  // ---- radial polylines: start, every attachment, a jag vertex in each long gap, on to the pane edge ----
+  var sidesHit = [0, 0, 0, 0], tipT = [];
+  for (i = 0; i < radials.length; i++){ var rad = radials[i], at = rad.attach.slice().sort(function(a, b){ return a.r - b.r; }), pts = [], tt = [], last = rad.startR;
+    if (rad.root){ pts.push([P3[0], P3[1]]); tt.push(0); } else { pts.push(verts[rad.startV].slice()); tt.push(rad.rt(rad.startR)); }
+    var rmax = RFAR * 1.6, q = 0, cur = rad.startR;
+    var pushR = function(r, vid){ var p = vid !== null && vid !== undefined && vid >= 0 ? verts[vid].slice() : polar(r, rad.ang(r)); pts.push(p); tt.push(rad.rt(r)); cur = r; };
+    var jag = function(ra, rb){ if (rb / Math.max(ra, 1e-4) > 1.2 && ra > 0){ var rm = Math.sqrt(ra * rb) * (1 + (g() - 0.5) * 0.08), kk = rad.kink > 0 ? (g() - 0.5) * 2 * rad.kink : (rad.sector ? (g() - 0.5) * 0.08 * (rad.sector.R.ang(rm) + rad.sector.off - rad.sector.L.ang(rm)) : 0);
+        pts.push(polar(rm, rad.ang(rm) + kk)); tt.push(rad.rt(rm)); } };
+    for (q = 0; q < at.length; q++){ if (at[q].r <= cur + 1e-6) continue; jag(cur, at[q].r); pushR(at[q].r, at[q].v); }
+    var guard = 0; while (guard++ < 40){ var pl2 = pts[pts.length - 1]; if (Math.abs(pl2[0]) > PW || Math.abs(pl2[1]) > PH || cur > rmax) break; var rn = Math.max(cur * 1.28, cur + 0.03); jag(cur, rn); pushR(rn, null); }
+    var res = emitPoly(pts, tt, 'rad'); rad.exit = res.exit; rad.tExit = res.tExit; if (res.exit >= 0){ sidesHit[res.exit] = 1; tipT.push(res.tExit); } }
+  // connectors (the flaw was too far off the radial's line to bend to)
+  for (i = 0; i < connectors.length; i++){ var cn = connectors[i], pr = polar(cn.r, cn.rad.ang(cn.r)); if (Math.abs(pr[0]) >= PW || Math.abs(pr[1]) >= PH) continue; var t0c = cn.rad.rt(cn.r) + 0.04; edge(vtx(pr[0], pr[1]), cn.v, t0c, 0.08, 'conn'); }
+  // the tap cracks themselves, already complete
+  for (i = 0; i < starSegs.length; i++){ var wp2 = starSegs[i], tt2 = []; for (k = 0; k < wp2.length; k++) tt2.push(-1); emitPoly(wp2, tt2, 'star'); }
+  var tm1 = performance.now() - tm0;
+  // ---- planarity: every crossing becomes a shared vertex (T-junctions too) ----
+  var cs = 0.08, gw = Math.ceil(2 * PW / cs) + 1, gh = Math.ceil(2 * PH / cs) + 1, grid = new Array(gw * gh), n0 = edges.length;
+  for (i = 0; i < gw * gh; i++) grid[i] = [];
+  var cellOf = function(x, y){ return [clamp(Math.floor((x + PW) / cs), 0, gw - 1), clamp(Math.floor((y + PH) / cs), 0, gh - 1)]; };
+  for (i = 0; i < n0; i++){ var e = edges[i], A = verts[e.a], Bq = verts[e.b], c0 = cellOf(Math.min(A[0], Bq[0]), Math.min(A[1], Bq[1])), c1 = cellOf(Math.max(A[0], Bq[0]), Math.max(A[1], Bq[1]));
+    for (var gy = c0[1]; gy <= c1[1]; gy++) for (var gx = c0[0]; gx <= c1[0]; gx++) grid[gy * gw + gx].push(i); }
+  var splits = new Array(n0), seenPair = {}, nX = 0, xk = {};
+  var addSplit = function(ei, t, p){ if (!splits[ei]) splits[ei] = []; splits[ei].push({ t: t, p: p }); };
+  for (i = 0; i < gw * gh; i++){ var lst = grid[i];
+    for (var u1 = 0; u1 < lst.length; u1++) for (var u2 = u1 + 1; u2 < lst.length; u2++){ var ia = lst[u1], ib = lst[u2], key = ia < ib ? ia + '|' + ib : ib + '|' + ia; if (seenPair[key]) continue; seenPair[key] = 1;
+      var e1 = edges[ia], e2 = edges[ib]; if (e1.a === e2.a || e1.a === e2.b || e1.b === e2.a || e1.b === e2.b) continue;
+      var p1 = verts[e1.a], p2 = verts[e1.b], p3 = verts[e2.a], p4 = verts[e2.b];
+      var d1x = p2[0] - p1[0], d1y = p2[1] - p1[1], d2x = p4[0] - p3[0], d2y = p4[1] - p3[1], den = d1x * d2y - d1y * d2x; if (Math.abs(den) < 1e-14) continue;
+      var t = ((p3[0] - p1[0]) * d2y - (p3[1] - p1[1]) * d2x) / den, u = ((p3[0] - p1[0]) * d1y - (p3[1] - p1[1]) * d1x) / den, eps = 1e-6;
+      if (t < -eps || t > 1 + eps || u < -eps || u > 1 + eps) continue;
+      var tin = t > eps && t < 1 - eps, uin = u > eps && u < 1 - eps; if (!tin && !uin) continue;
+      var kk2 = e1.kind < e2.kind ? e1.kind + '/' + e2.kind : e2.kind + '/' + e1.kind; xk[kk2] = (xk[kk2] || 0) + 1;
+      var px = p1[0] + d1x * t, py = p1[1] + d1y * t, pt;
+      if (tin && uin){ pt = [px, py]; addSplit(ia, t, pt); addSplit(ib, u, pt); nX++; }
+      else if (tin){ pt = u <= eps ? p3 : p4; addSplit(ia, t, pt); nX++; }
+      else { pt = t <= eps ? p1 : p2; addSplit(ib, u, pt); nX++; } } }
+  for (i = 0; i < n0; i++){ var sp = splits[i]; if (!sp) continue; var e0 = edges[i]; e0.dead = true; sp.sort(function(a, b){ return a.t - b.t; });
+    var prevV = e0.a, prevT = 0;
+    for (k = 0; k <= sp.length; k++){ var tq = k < sp.length ? sp[k].t : 1, vq = k < sp.length ? vtx(sp[k].p[0], sp[k].p[1]) : e0.b; if (tq - prevT < 1e-9 && k < sp.length) continue;
+      edge(prevV, vq, e0.t0 + e0.dur * prevT, e0.dur * (tq - prevT), e0.kind); prevV = vq; prevT = tq; } }
+  // ---- the pane border: boundary vertices in perimeter order ----
+  var corners = [vtx(-PW, -PH), vtx(PW, -PH), vtx(PW, PH), vtx(-PW, PH)], bverts = [];
+  for (i = 0; i < verts.length; i++){ var pv2 = verts[i]; if (!onBorder(pv2)) continue; var s;
+    if (Math.abs(pv2[1] + PH) < EDGE_EPS) s = pv2[0] + PW; else if (Math.abs(pv2[0] - PW) < EDGE_EPS) s = 2 * PW + pv2[1] + PH; else if (Math.abs(pv2[1] - PH) < EDGE_EPS) s = 2 * PW + 2 * PH + (PW - pv2[0]); else s = 4 * PW + 2 * PH + (PH - pv2[1]);
+    bverts.push({ v: i, s: s }); }
+  bverts.sort(function(a, b){ return a.s - b.s; });
+  for (i = 0; i < bverts.length; i++){ var nb = bverts[(i + 1) % bverts.length]; edge(bverts[i].v, nb.v, -1, 0.01, 'border'); }
+  // ---- schedule summary and the stress sounds ----
+  var tFull = 0, events = [], nSeg = 0;
+  for (i = 0; i < edges.length; i++){ var ee = edges[i]; if (ee.dead || ee.kind === 'border' || ee.kind === 'star') continue; nSeg++; tFull = Math.max(tFull, ee.t0 + ee.dur);
+    var mx = (verts[ee.a][0] + verts[ee.b][0]) * 0.5, pan = clamp(mx / PW, -1, 1), rr2 = Math.hypot(mx - P3[0], (verts[ee.a][1] + verts[ee.b][1]) * 0.5 - P3[1]);
+    if (ee.kind === 'rad' && g() < 0.42) events.push({ t: ee.t0, stress: 0.45 + 0.55 * (1 - clamp(rr2 / RFAR, 0, 1)), pan: pan });
+    else if ((ee.kind === 'ring' || ee.kind === 'cross') && g() < 0.6) events.push({ t: ee.t0, chirp: 0.45 + 0.55 * g(), pan: pan }); }
+  for (i = 0; i < radials.length; i++) if (!radials[i].root) events.push({ t: radials[i].rt(radials[i].startR), stress: 1.0, pan: 0 });
+  events.sort(function(a, b){ return a.t - b.t; });
+  var ev2 = [], lastT = -1; for (i = 0; i < events.length; i++){ if (events[i].t - lastT < 0.03) continue; ev2.push(events[i]); lastT = events[i].t; }
+  var sides = sidesHit[0] + sidesHit[1] + sidesHit[2] + sidesHit[3];
+  // the whole run, first segment to last, stays within 4 s: a slow layout is compressed uniformly (order and relative speeds kept)
+  if (tFull > 3.95){ var sc = 3.95 / tFull;
+    for (i = 0; i < edges.length; i++){ var es = edges[i]; if (es.kind === 'border' || es.kind === 'star') continue; es.t0 *= sc; es.dur *= sc; }
+    for (i = 0; i < ev2.length; i++) ev2[i].t *= sc;
+    T_SPREAD *= sc; tFull = 3.95; }
+  return { verts: verts, edges: edges, tFull: tFull, sidesHit: sides, events: ev2, nSeg: nSeg, nX: nX, xk: xk, nRad: radials.length, nRing: nRing, nCross: nCross, nBranch: nBranch, T_SPREAD: T_SPREAD, RFAR: RFAR, E: E, Ed: Ed, covTab: covTab, tmarks: [+tm1.toFixed(1), +(performance.now() - tm0).toFixed(1)] };
+}
+// the network's segments become visible crack quads (pane uv, crack time)
+function emitNetwork(net, P3){
+  for (var i = 0; i < net.edges.length; i++){ var e = net.edges[i]; if (e.dead || e.kind === 'border' || e.kind === 'star') continue;
+    var A = net.verts[e.a], B = net.verts[e.b], r = Math.hypot((A[0] + B[0]) * 0.5 - P3[0], (A[1] + B[1]) * 0.5 - P3[1]) / net.RFAR;
+    SEG_W = 1.2 - 0.65 * clamp(r, 0, 1);
+    var a = toUV(A[0], A[1]), b = toUV(B[0], B[1]); addSeg(a[0], a[1], b[0], b[1], ST.ct3 + e.t0, e.dur); }
+  SEG_W = 1.0;
+}
+// faces of the planar graph -> shards. Dangling cracks are pruned first: they are visible but separate nothing.
+function* generateCells(net){
+  var verts = net.verts, edges = net.edges, n = verts.length, i, k, tm0 = performance.now();
+  var adj = new Array(n); for (i = 0; i < n; i++) adj[i] = [];
+  for (k = 0; k < edges.length; k++){ var e = edges[k]; if (e.dead) continue; adj[e.a].push({ to: e.b, e: k }); adj[e.b].push({ to: e.a, e: k }); }
+  var gone = new Uint8Array(edges.length), deg = new Int32Array(n), stack = [];
+  for (i = 0; i < n; i++){ deg[i] = adj[i].length; if (deg[i] === 1) stack.push(i); }
+  while (stack.length){ var v = stack.pop(); if (deg[v] !== 1) continue; var l = adj[v];
+    for (k = 0; k < l.length; k++){ if (gone[l[k].e]) continue; gone[l[k].e] = 1; deg[v] = 0; deg[l[k].to]--; if (deg[l[k].to] === 1) stack.push(l[k].to); break; } }
+  yield;
+  var hv = new Array(n);
+  for (i = 0; i < n; i++){ var out = [], l2 = adj[i]; for (k = 0; k < l2.length; k++){ if (gone[l2[k].e]) continue; var o = l2[k].to; out.push({ to: o, e: l2[k].e, ang: Math.atan2(verts[o][1] - verts[i][1], verts[o][0] - verts[i][0]) }); }
+    out.sort(function(a, b){ return a.ang - b.ang; }); hv[i] = out; }
+  yield;
+  var seen = new Uint8Array(edges.length * 2), faces = [];
+  var hid = function(u, h){ return h.e * 2 + (u === edges[h.e].a ? 0 : 1); };
+  for (i = 0; i < n; i++) for (k = 0; k < hv[i].length; k++){
+    var h = hv[i][k], u = i; if (seen[hid(u, h)]) continue; var poly = [], guard = 0;
+    while (guard++ < 200000){ var id = hid(u, h); if (seen[id]) break; seen[id] = 1; poly.push(u);
+      var v2 = h.to, lst = hv[v2], m = lst.length, idx = 0; for (var q = 0; q < m; q++) if (lst[q].e === h.e){ idx = q; break; }
+      h = lst[(idx - 1 + m) % m]; u = v2; }
+    if (poly.length >= 3) faces.push(poly); }
+  yield;
+  var shards = [], sum = 0, cnt = 0;
+  for (i = 0; i < faces.length; i++){ var f = faces[i], pts = []; for (k = 0; k < f.length; k++) pts.push(verts[f[k]]);
+    var A = polyArea(pts); if (A <= 2e-6) continue; sum += A; var sh = buildShard(pts, polyCentroid(pts)); if (sh) shards.push(sh);
+    if ((++cnt & 63) === 63) yield; }
+  var areaErr = (sum - 4 * PW * PH) / (4 * PW * PH);
+  if (Math.abs(areaErr) > 0.01) console.warn('[surprise] cells cover ' + (sum / (4 * PW * PH) * 100).toFixed(1) + '% of the pane');
+  net.tmarks.push(+(performance.now() - tm0).toFixed(1));
+  return { shards: shards, tFull: net.tFull, cells: shards.length, areaErr: +areaErr.toFixed(4), faces: faces.length, tmarks: net.tmarks };
+}
+// shard mesh: centre + inner ring (flat) + outer ring (bevelled normals, edge=1). Local coords relative to the site.
+function buildShard(poly, site){
+  var n = poly.length, area = Math.abs(polyArea(poly)); if (area < 2e-6) return null;
+  var cx = site[0], cy = site[1], meanR = 0, i;
+  for (i = 0; i < n; i++) meanR += Math.hypot(poly[i][0] - cx, poly[i][1] - cy); meanR /= n;
+  var bevel = clamp(0.28 * meanR, 0.004, 0.03), tanB = 0.75;
+  var nv = 1 + 2 * n, lp = new Float32Array(nv * 2), ln = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), ed = new Float32Array(nv);
+  var set = function(idx, x, y, nx, ny, nz, e){ lp[idx * 2] = x; lp[idx * 2 + 1] = y; ln[idx * 3] = nx; ln[idx * 3 + 1] = ny; ln[idx * 3 + 2] = nz; var t = toUV(cx + x, cy + y); uv[idx * 2] = t[0]; uv[idx * 2 + 1] = t[1]; ed[idx] = e; };
+  set(0, 0, 0, 0, 0, 1, 0);
+  var maxR = 0;
+  for (i = 0; i < n; i++){ var x = poly[i][0] - cx, y = poly[i][1] - cy, d = Math.hypot(x, y) + 1e-9; if (d > maxR) maxR = d;
+    var k = clamp(bevel / d, 0.12, 0.5); set(1 + i, x * (1 - k), y * (1 - k), 0, 0, 1, 0);
+    var l = Math.hypot(x / d * tanB, y / d * tanB, 1); set(1 + n + i, x, y, x / d * tanB / l, y / d * tanB / l, 1 / l, 1); }
+  var idx = [];
+  for (i = 0; i < n; i++){ var j = (i + 1) % n; idx.push(0, 1 + i, 1 + j); idx.push(1 + i, 1 + n + i, 1 + n + j); idx.push(1 + i, 1 + n + j, 1 + j); }
+  var mass = area * 1.0;
+  return { poly: poly, c: [cx, cy], n: n, nv: nv, lp: lp, ln: ln, uv: uv, ed: ed, idx: idx, area: area, mass: mass, radius: maxR, inertia: mass * maxR * maxR * 0.5,
+    pos: [cx, cy, 0], q: [0, 0, 0, 1], vel: [0, 0, 0], ang: [0, 0, 0], alive: true, released: false, tooth: false, stress: 0, cracking: 0, mode: 'burst', band: 0, tRel: 0 };
+}
+// split a shard polygon (local coords around its site) by a jagged line through near its centre -> two shards
+function splitShard(sh, g){
+  var n = sh.n, poly = [], i;
+  for (i = 0; i < n; i++) poly.push([sh.lp[(1 + n + i) * 2], sh.lp[(1 + n + i) * 2 + 1]]);
+  var a = g() * 6.283, nx = Math.cos(a), ny = Math.sin(a), ox = (g() - 0.5) * 0.3 * sh.radius, oy = (g() - 0.5) * 0.3 * sh.radius;
+  var A = clipPoly(poly, ox, oy, nx, ny), B = clipPoly(poly, ox, oy, -nx, -ny);
+  if (A.length < 3 || B.length < 3) return null;
+  var aA = Math.abs(polyArea(A)), aB = Math.abs(polyArea(B)); if (aA < sh.area * 0.08 || aB < sh.area * 0.08) return null;
+  // jag the new cut edge identically on both halves: points exactly on the cut line get an offset along the line normal
+  var jag = function(pl){ var out = []; for (var k = 0; k < pl.length; k++){ var p = pl[k], q = pl[(k + 1) % pl.length];
+      var dp = Math.abs((p[0] - ox) * nx + (p[1] - oy) * ny), dq = Math.abs((q[0] - ox) * nx + (q[1] - oy) * ny); out.push(p);
+      if (dp < 1e-7 && dq < 1e-7){ var tx = -ny, ty = nx, s0 = (p[0] - ox) * tx + (p[1] - oy) * ty, s1 = (q[0] - ox) * tx + (q[1] - oy) * ty, len = Math.abs(s1 - s0);
+        var s = s0 + (s1 - s0) * 0.5, off = (ihash(Math.round((s0 + s1) * 1e5)) - 0.5) * 0.28 * len;
+        out.push([ox + tx * s + nx * off, oy + ty * s + ny * off]); } } return out; };
+  var res = [];
+  [jag(A), jag(B)].forEach(function(pl){ if (polyArea(pl) < 0) pl.reverse(); var c = polyCentroid(pl);
+    var wp = []; for (var k = 0; k < pl.length; k++) wp.push([pl[k][0] + sh.c[0], pl[k][1] + sh.c[1]]);
+    var ns = buildShard(wp, [c[0] + sh.c[0], c[1] + sh.c[1]]); if (ns){ ns.localOff = [c[0], c[1]]; res.push(ns); } });
+  return res.length === 2 ? res : null;
+}
+
+/* ------------------------------------------------------------------ *
+ *  matrices, camera                                                    *
+ * ------------------------------------------------------------------ */
+function m4Persp(o, fovy, asp, n, f){ var t = 1 / Math.tan(fovy / 2); o.fill(0); o[0] = t / asp; o[5] = t; o[10] = (f + n) / (n - f); o[11] = -1; o[14] = 2 * f * n / (n - f); return o; }
+function m4Mul(o, a, b){ var r = new Float32Array(16); for (var i = 0; i < 4; i++) for (var j = 0; j < 4; j++){ var s = 0; for (var k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k]; r[i * 4 + j] = s; } o.set(r); return o; }
+// camera: position, yaw (about y), pitch (about x), roll (about z); looks down -z
+function m4View(o, pos, yaw, pitch, roll){
+  var cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll);
+  // camera rotation Rc = Ry(yaw) * Rx(pitch) * Rz(roll); view rotation = Rc^T
+  var r00 = cy * cr + sy * sp * sr, r01 = -cy * sr + sy * sp * cr, r02 = sy * cp;
+  var r10 = cp * sr, r11 = cp * cr, r12 = -sp;
+  var r20 = -sy * cr + cy * sp * sr, r21 = sy * sr + cy * sp * cr, r22 = cy * cp;
+  // columns of Rc are camera axes; view = Rc^T * T(-pos)
+  o[0] = r00; o[4] = r10; o[8] = r20; o[12] = -(r00 * pos[0] + r10 * pos[1] + r20 * pos[2]);
+  o[1] = r01; o[5] = r11; o[9] = r21; o[13] = -(r01 * pos[0] + r11 * pos[1] + r21 * pos[2]);
+  o[2] = r02; o[6] = r12; o[10] = r22; o[14] = -(r02 * pos[0] + r12 * pos[1] + r22 * pos[2]);
+  o[3] = 0; o[7] = 0; o[11] = 0; o[15] = 1; return o;
+}
+var cam = { pos: [0, 0, 1.3], yaw: 0, pitch: 0, roll: 0, fov: 50 * Math.PI / 180, dist: 1.3, view: new Float32Array(16), proj: new Float32Array(16), vp: new Float32Array(16), asp: 1.6 };
+function camUpdate(){
+  m4Persp(cam.proj, cam.fov, cam.asp, 0.05, 20);
+  m4View(cam.view, cam.pos, cam.yaw, cam.pitch, cam.roll);
+  m4Mul(cam.vp, cam.proj, cam.view);
+}
+function project(x, y, z, out){ var m = cam.vp; var w = m[3] * x + m[7] * y + m[11] * z + m[15]; out[0] = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w; out[1] = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w; out[2] = w; return out; }
+// a pointer on the screen (uv) -> point on the pane plane z=0 (world), using the current camera
+function screenToPane(u, v){
+  var tanH = Math.tan(cam.fov / 2), ndx = u * 2 - 1, ndy = v * 2 - 1;
+  // ray in camera space then rotated by camera rotation
+  var dx = ndx * tanH * cam.asp, dy = ndy * tanH, dz = -1;
+  var cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch), cr = Math.cos(cam.roll), sr = Math.sin(cam.roll);
+  var r00 = cy * cr + sy * sp * sr, r01 = -cy * sr + sy * sp * cr, r02 = sy * cp, r10 = cp * sr, r11 = cp * cr, r12 = -sp, r20 = -sy * cr + cy * sp * sr, r21 = sy * sr + cy * sp * cr, r22 = cy * cp;
+  var wx = r00 * dx + r01 * dy + r02 * dz, wy = r10 * dx + r11 * dy + r12 * dz, wz = r20 * dx + r21 * dy + r22 * dz;
+  var t = -cam.pos[2] / wz; return [cam.pos[0] + wx * t, cam.pos[1] + wy * t];
+}
+
+/* ------------------------------------------------------------------ *
+ *  render targets, resolution scaling                                  *
+ * ------------------------------------------------------------------ */
+var RT = {}, W = 2, Hh = 2, resScale = 1.0, cityW = 512, cityH = 256, paneW = 1024, paneH = 1024;
+var SCL_SCENE = HDR ? 1 : 0.25, SCL_CITY = (HDR && IS2) ? 1 : 0.25, SCL_PANE = (HDR && IS2) ? 1 : 0.25, PANE_ENC = (HDR && IS2) ? 0 : 1, CITY_ENC = IS2 ? 0 : 1;   // 8-bit buffers store sqrt(value); frozen pane: half-float, or 8-bit with sqrt encoding (dark scene, no posterization)
+function allocTargets(){
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  var cw = Math.max(2, Math.floor(window.innerWidth * dpr * resScale)), ch = Math.max(2, Math.floor(window.innerHeight * dpr * resScale));
+  var cap = 1.65e6; if (cw * ch > cap){ var f = Math.sqrt(cap / (cw * ch)); cw = Math.floor(cw * f); ch = Math.floor(ch * f); }
+  W = cw; Hh = ch; canvas.width = W; canvas.height = Hh;
+  cam.asp = W / Hh;
+  cam.dist = 0.90 * Math.min(PH, PW / cam.asp) / Math.tan(cam.fov / 2);
+  for (var k in RT) delRT(RT[k]); RT = {};
+  RT.scene = makeRT(W, Hh, { half: true, depth: true });
+  if (IS2){ cityH = Math.round(Hh * 0.56); cityW = Math.round(cityH * PW / PH); paneH = Math.round(Hh * 1.05); paneW = Math.round(paneH * PW / PH); }
+  else { cityW = 1024; cityH = 512; paneW = 2048; paneH = 1024; }
+  RT.city = makeRT(cityW, cityH, { half: IS2, mip: true });
+  RT.crack = makeRT(paneW, paneH, { half: false });
+  RT.pane = makeRT(paneW, paneH, { half: HDR && IS2, mip: true });
+  RT.b0 = makeRT(W >> 1, Hh >> 1, { half: true }); RT.b0t = makeRT(W >> 1, Hh >> 1, { half: true });
+  RT.b1 = makeRT(W >> 2, Hh >> 2, { half: true }); RT.b1t = makeRT(W >> 2, Hh >> 2, { half: true });
+  RT.b2 = makeRT(W >> 3, Hh >> 3, { half: true }); RT.b2t = makeRT(W >> 3, Hh >> 3, { half: true });
+  camUpdate();
+}
+
+/* ------------------------------------------------------------------ *
+ *  fluid: stable fluids at low res; CPU field via PBO (fixed latency)  *
+ * ------------------------------------------------------------------ */
+var FL = { w: 128, h: 72, rw: 64, rh: 36, field: new Float32Array(64 * 36 * 2), bytes: new Uint8Array(64 * 36 * 4), valid: false, stall: 0, issued: [false, false], fence: [null, null], pbo: [null, null], rb: 0, dyeOn: false, amb: 0.0, step: 0 };
+(function fluidInit(){
+  var o = { half: true, filter: false };
+  FL.vel = [makeRT(FL.w, FL.h, o), makeRT(FL.w, FL.h, o)]; FL.press = [makeRT(FL.w, FL.h, o), makeRT(FL.w, FL.h, o)];
+  FL.div = makeRT(FL.w, FL.h, o); FL.curl = makeRT(FL.w, FL.h, o); FL.dye = [makeRT(FL.w, FL.h, o), makeRT(FL.w, FL.h, o)];
+  FL.pack = makeRT(FL.rw, FL.rh, { half: false, filter: false }); FL.dye0 = makeRT(FL.w, FL.h, o);
+  if (IS2){ for (var i = 0; i < 2; i++){ FL.pbo[i] = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, FL.pbo[i]); gl.bufferData(gl.PIXEL_PACK_BUFFER, FL.rw * FL.rh * 4, gl.STREAM_READ); } gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); }
+  fluidClear();
+})();
+function fPass(prog, target){ use(prog); U2f(prog, 'uTexel', 1 / FL.w, 1 / FL.h); U1f(prog, 'uAsp', cam.asp); bindRT(target); drawQuad(prog); }
+function fluidClear(){ var z = P.fZero; [FL.vel[0], FL.vel[1], FL.press[0], FL.press[1], FL.div, FL.curl, FL.dye[0], FL.dye[1]].forEach(function(rt){ fPass(z, rt); }); FL.valid = false; FL.field.fill(0); }
+function fluidInitDye(){ use(P.fInit); U1f(P.fInit, 'uSeed', SHADER_SEED * 0.37); fPass(P.fInit, FL.dye[0]); fPass(P.fInit, FL.dye0); FL.dyeOn = true; }
+var fluidPtr = { on: 0, p0: [0.5, 0.5], p1: [0.5, 0.5], fx: 0, fy: 0, rad: 0.04 };
+function fluidStep(dt, T){
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  var p;
+  p = P.fAdvect; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); U1f(p, 'uDt', dt); U1f(p, 'uDiss', 1 / (1 + dt * 0.34)); fPass(p, FL.vel[1]); FL.vel.reverse();
+  p = P.fSplat; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); U2f(p, 'uP0', fluidPtr.p0[0], fluidPtr.p0[1]); U2f(p, 'uP1', fluidPtr.p1[0], fluidPtr.p1[1]);
+  U2f(p, 'uForce', fluidPtr.fx, fluidPtr.fy); U1f(p, 'uRad', fluidPtr.rad); U1f(p, 'uDt', dt); U1f(p, 'uAmb', FL.amb); U1f(p, 'uT', T); U1f(p, 'uOn', fluidPtr.on); fPass(p, FL.vel[1]); FL.vel.reverse();
+  p = P.fCurl; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); fPass(p, FL.curl);
+  p = P.fVort; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); Utex(p, 'uCurl', 1, FL.curl.tex); U1f(p, 'uEps', 0.15); U1f(p, 'uDt', dt); fPass(p, FL.vel[1]); FL.vel.reverse();
+  p = P.fDiv; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); fPass(p, FL.div);
+  p = P.fPress; use(p); Utex(p, 'uDiv', 1, FL.div.tex);
+  for (var i = 0; i < 20; i++){ Utex(p, 'uPress', 0, FL.press[0].tex); fPass(p, FL.press[1]); FL.press.reverse(); }
+  p = P.fGrad; use(p); Utex(p, 'uPress', 0, FL.press[0].tex); Utex(p, 'uVel', 1, FL.vel[0].tex); fPass(p, FL.vel[1]); FL.vel.reverse();
+  if (FL.dyeOn){ p = P.fDye; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); Utex(p, 'uDye', 1, FL.dye[0].tex); Utex(p, 'uDye0', 2, FL.dye0.tex); U1f(p, 'uHeal', 0.03); U1f(p, 'uDt', dt); U1f(p, 'uDiss', 0.004); U1f(p, 'uThin', 0.07); U1f(p, 'uT', T); fPass(p, FL.dye[1]); FL.dye.reverse(); }
+  p = P.fPack; use(p); Utex(p, 'uVel', 0, FL.vel[0].tex); U2f(p, 'uTexel', 1 / FL.w, 1 / FL.h); U1f(p, 'uAsp', cam.asp); bindRT(FL.pack); drawQuad(p);
+  FL.step++;
+}
+function decodeField(){ var b = FL.bytes, f = FL.field; for (var i = 0, n = FL.rw * FL.rh; i < n; i++){ var nx = (b[i * 4] + b[i * 4 + 1] / 255) / 255, ny = (b[i * 4 + 2] + b[i * 4 + 3] / 255) / 255; f[i * 2] = (nx * 2 - 1) * 4.0; f[i * 2 + 1] = (ny * 2 - 1) * 4.0; } FL.valid = true; }
+// one readback per rendered frame. WebGL2: a PBO with a fence; the bytes are fetched only once the fence has
+// signalled (never a blocking getBufferSubData), one transfer in flight at a time. sync: a direct read (WebGL1, fast-forward).
+function fluidReadback(sync){
+  bindRT(FL.pack);
+  if (!IS2 || sync){ gl.readPixels(0, 0, FL.rw, FL.rh, gl.RGBA, gl.UNSIGNED_BYTE, FL.bytes); decodeField(); return; }
+  var i = FL.rb;
+  if (FL.issued[i]){
+    if (gl.getSyncParameter(FL.fence[i], gl.SYNC_STATUS) !== gl.SIGNALED){ FL.stall++; return; }
+    gl.deleteSync(FL.fence[i]); FL.fence[i] = null;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, FL.pbo[i]); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, FL.bytes); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); FL.issued[i] = false; decodeField(); }
+  var j = 1 - i;
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, FL.pbo[j]); gl.readPixels(0, 0, FL.rw, FL.rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+  FL.fence[j] = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); FL.issued[j] = true; gl.flush(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  FL.rb = j;
+}
+// sample the CPU copy of the velocity field (uv in 0..1) -> out [vx, vy] in uv-height units per second
+function fieldAt(u, v, out){
+  if (!FL.valid){ out[0] = 0; out[1] = 0; return out; }
+  var x = clamp(u * FL.rw - 0.5, 0, FL.rw - 1.001), y = clamp(v * FL.rh - 0.5, 0, FL.rh - 1.001), ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy, f = FL.field;
+  var i00 = (iy * FL.rw + ix) * 2, i10 = i00 + 2, i01 = i00 + FL.rw * 2, i11 = i01 + 2;
+  out[0] = (f[i00] * (1 - fx) + f[i10] * fx) * (1 - fy) + (f[i01] * (1 - fx) + f[i11] * fx) * fy;
+  out[1] = (f[i00 + 1] * (1 - fx) + f[i10 + 1] * fx) * (1 - fy) + (f[i01 + 1] * (1 - fx) + f[i11 + 1] * fx) * fy;
+  return out;
+}
+
+/* ------------------------------------------------------------------ *
+ *  quaternions                                                          *
+ * ------------------------------------------------------------------ */
+function qIntegrate(q, w, dt){ var qx = q[0], qy = q[1], qz = q[2], qw = q[3], wx = w[0], wy = w[1], wz = w[2], h = 0.5 * dt;
+  var nx = qx + h * (wx * qw + wy * qz - wz * qy), ny = qy + h * (wy * qw + wz * qx - wx * qz), nz = qz + h * (wz * qw + wx * qy - wy * qx), nw = qw + h * (-wx * qx - wy * qy - wz * qz);
+  var l = Math.hypot(nx, ny, nz, nw) || 1; q[0] = nx / l; q[1] = ny / l; q[2] = nz / l; q[3] = nw / l; }
+function qMat(q, m){ var x = q[0], y = q[1], z = q[2], w = q[3], xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+  m[0] = 1 - 2 * (yy + zz); m[1] = 2 * (xy - wz); m[2] = 2 * (xz + wy); m[3] = 2 * (xy + wz); m[4] = 1 - 2 * (xx + zz); m[5] = 2 * (yz - wx); m[6] = 2 * (xz - wy); m[7] = 2 * (yz + wx); m[8] = 1 - 2 * (xx + yy); }
+function qRandom(g){ var u1 = g(), u2 = g() * 6.283185, u3 = g() * 6.283185, a = Math.sqrt(1 - u1), b = Math.sqrt(u1); return [a * Math.sin(u2), a * Math.cos(u2), b * Math.sin(u3), b * Math.cos(u3)]; }
+
+/* ------------------------------------------------------------------ *
+ *  shard mesh: one dynamic VBO, CPU transforms, sorted back to front   *
+ * ------------------------------------------------------------------ */
+var MESH = { list: [], vbo: gl.createBuffer(), ibo: gl.createBuffer(), vdata: null, idata: null, nIdx: 0, nVert: 0, cap: 0 };
+var tmpM = new Float32Array(9);
+function meshBuild(list){
+  var nv = 0, ni = 0, i, v;
+  for (i = 0; i < list.length; i++){ list[i].base = nv; nv += list[i].nv; ni += list[i].idx.length; }
+  if (!EXT.uint && nv > 65000){ console.warn('too many vertices for 16-bit indices'); }
+  MESH.list = list; MESH.nVert = nv; MESH.vdata = new Float32Array(nv * 13); MESH.idata = EXT.uint ? new Uint32Array(ni) : new Uint16Array(ni); MESH.cap = ni;
+  for (i = 0; i < list.length; i++){ var sh = list[i], b = sh.base; for (v = 0; v < sh.nv; v++){ var o = (b + v) * 13; MESH.vdata[o + 3] = sh.uv[v * 2]; MESH.vdata[o + 4] = sh.uv[v * 2 + 1]; MESH.vdata[o + 8] = sh.ed[v]; } }
+  gl.bindBuffer(gl.ARRAY_BUFFER, MESH.vbo); gl.bufferData(gl.ARRAY_BUFFER, MESH.vdata.byteLength, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, MESH.ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, MESH.idata.byteLength, gl.DYNAMIC_DRAW);
+}
+var sortKeys = [];
+// how far a piece has left the pane, for its look: in place (and sagging in the hold) it is the pane itself; a released
+// piece becomes a free shard over 0.3 s; a tooth left in the frame shows its broken edge, slowly, after the crash
+function shardLoose(s, T){
+  if (s.tooth) return 0.25 + 0.5 * ss((T - ST.tImpact) / 2.0);
+  if (!s.released) return ST.impactDone ? 0.25 : ST.holdEnv * 0.25;
+  var l0 = s.loose0 || 0.25; return l0 + (1 - l0) * ss((T - s.tRel) / 0.3);
+}
+function meshUpdate(){
+  var list = MESH.list, vd = MESH.vdata, id = MESH.idata, cp = cam.pos, i, v, o = 0;
+  sortKeys.length = list.length;
+  for (i = 0; i < list.length; i++){ var s = list[i]; s.depth = s.alive ? (s.pos[0] - cp[0]) * (s.pos[0] - cp[0]) + (s.pos[1] - cp[1]) * (s.pos[1] - cp[1]) + (s.pos[2] - cp[2]) * (s.pos[2] - cp[2]) : -1; sortKeys[i] = s; }
+  sortKeys.sort(function(a, b){ return b.depth - a.depth; });
+  for (i = 0; i < sortKeys.length; i++){ var sh = sortKeys[i]; if (!sh.alive) continue; var ix = sh.idx, b = sh.base; for (v = 0; v < ix.length; v++) id[o++] = ix[v] + b; }
+  MESH.nIdx = o;
+  for (i = 0; i < list.length; i++){ var sh2 = list[i]; if (!sh2.alive) continue; qMat(sh2.q, tmpM); var m = tmpM, lp = sh2.lp, ln = sh2.ln, px = sh2.pos[0], py = sh2.pos[1], pz = sh2.pos[2];
+    var vx = sh2.vel[0], vy = sh2.vel[1], vz = sh2.vel[2], sp = Math.hypot(vx, vy, vz), L = Math.min(sp * 0.014, 0.06), sx = 0, sy = 0, sz = 0;
+    if (sp > 1e-4){ sx = vx / sp; sy = vy / sp; sz = vz / sp; }
+    var invR = 1 / (sh2.radius + 1e-6), base = sh2.base, loose = shardLoose(sh2, ST.T);
+    for (v = 0; v < sh2.nv; v++){ var lx = lp[v * 2], ly = lp[v * 2 + 1];
+      var wx = m[0] * lx + m[1] * ly, wy = m[3] * lx + m[4] * ly, wz = m[6] * lx + m[7] * ly;
+      if (L > 0){ var pr = (wx * sx + wy * sy + wz * sz) * invR; wx += sx * L * pr; wy += sy * L * pr; wz += sz * L * pr; }
+      var oo = (base + v) * 13; vd[oo] = px + wx; vd[oo + 1] = py + wy; vd[oo + 2] = pz + wz; vd[oo + 12] = loose;
+      var nx = ln[v * 3], ny = ln[v * 3 + 1], nz = ln[v * 3 + 2];
+      vd[oo + 5] = m[0] * nx + m[1] * ny + m[2] * nz; vd[oo + 6] = m[3] * nx + m[4] * ny + m[5] * nz; vd[oo + 7] = m[6] * nx + m[7] * ny + m[8] * nz;
+      vd[oo + 9] = vx; vd[oo + 10] = vy; vd[oo + 11] = vz; } }
+  gl.bindBuffer(gl.ARRAY_BUFFER, MESH.vbo); gl.bufferSubData(gl.ARRAY_BUFFER, 0, vd);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, MESH.ibo); gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, id.subarray(0, o));
+}
+function meshDraw(prog){
+  if (!MESH.nIdx) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, MESH.vbo);
+  var a = prog.a, S = 52;
+  gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(a.aLoose); gl.vertexAttribPointer(a.aLoose, 1, gl.FLOAT, false, S, 48);
+  gl.enableVertexAttribArray(a.aUV); gl.vertexAttribPointer(a.aUV, 2, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(a.aNrm); gl.vertexAttribPointer(a.aNrm, 3, gl.FLOAT, false, S, 20);
+  gl.enableVertexAttribArray(a.aEdge); gl.vertexAttribPointer(a.aEdge, 1, gl.FLOAT, false, S, 32);
+  gl.enableVertexAttribArray(a.aVel); gl.vertexAttribPointer(a.aVel, 3, gl.FLOAT, false, S, 36);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, MESH.ibo);
+  gl.drawElements(gl.TRIANGLES, MESH.nIdx, EXT.uint ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0);
+  gl.disableVertexAttribArray(a.aUV); gl.disableVertexAttribArray(a.aNrm); gl.disableVertexAttribArray(a.aEdge); gl.disableVertexAttribArray(a.aVel); gl.disableVertexAttribArray(a.aLoose);
+}
+
+/* ------------------------------------------------------------------ *
+ *  shard physics                                                        *
+ * ------------------------------------------------------------------ */
+var GRAV = 1.4, tmpV = [0, 0], tmpV2 = [0, 0], tmpP = [0, 0, 0];
+// the collapse is a wave: the pieces around the impact go first, then band by band outward (one band of radius
+// every 0.165 s), the big pieces at the edge hang on and slide off late; some edge pieces never go: the teeth.
+function scheduleCollapse(list, P3){
+  var g = rngPhys, areas = list.map(function(s){ return s.area; }).sort(function(a, b){ return a - b; }), med = areas[areas.length >> 1] || 1e-3;
+  var hx = cam.dist * Math.tan(cam.fov / 2) * cam.asp, hy = cam.dist * Math.tan(cam.fov / 2);     // visible half extents on the pane plane
+  ST.med = med; ST.relQ = []; ST.teeth = []; var nLate = 0, nSlide = 0, nHidden = 0;
+  for (var i = 0; i < list.length; i++){ var s = list[i], r = Math.hypot(s.c[0] - P3[0], s.c[1] - P3[1]), touches = false, prot = -1;
+    for (var k = 0; k < s.poly.length; k++){ var p = s.poly[k]; if (onBorder(p)) touches = true; var ins = Math.min(hx - Math.abs(p[0]), hy - Math.abs(p[1])); if (ins > prot) prot = ins; }
+    s.band = Math.floor(r / 0.09); s.released = false; s.tooth = false; s.mode = 'burst';
+    var delay = s.band * 0.165 + g() * 0.07;
+    if (touches){ var big = s.area > 2.5 * med;
+      if (prot <= 0.002){ s.tooth = true; nHidden++; }
+      else if (prot < 0.16 && g() < 0.62) s.tooth = true;
+      else if (prot < 0.30 && g() < 0.25) s.tooth = true;
+      else if (prot < 0.30 && g() < 0.5){ delay += R(g, 1.0, 3.0); s.mode = 'slide'; nLate++; }
+      else if (big){ delay += R(g, 0.7, 1.6); s.mode = 'slide'; nSlide++; } }
+    if (s.tooth){ s.pos = [s.c[0], s.c[1], 0.003]; s.q = [0, 0, 0, 1]; s.vel = [0, 0, 0]; s.stress = 0; s.cracking = 0; ST.teeth.push(s); continue; }
+    s.tRel = ST.T + delay; ST.relQ.push(s); }
+  ST.relQ.sort(function(a, b){ return a.tRel - b.tRel; }); ST.lastBand = -1; ST.flight = list.filter(function(s){ return !s.tooth; });
+  ST.teethVisible = ST.teeth.length - nHidden;
+  console.log('[surprise] collapse: ' + ST.relQ.length + ' pieces over ' + (ST.relQ[ST.relQ.length - 1].tRel - ST.T).toFixed(2) + ' s (' + nSlide + ' slide late, ' + nLate + ' edge pieces let go late), ' + ST.teethVisible + ' teeth stay in the frame (+' + nHidden + ' out of view)');
+}
+function releaseOne(s, P3){
+  var g = rngPhys, rx = s.c[0] - P3[0], ry = s.c[1] - P3[1], r = Math.hypot(rx, ry) + 1e-6, ox = rx / r, oy = ry / r;
+  if (s.mode === 'slide'){                                   // tips over the edge, slides, falls
+    s.vel = [ox * 0.04 + (g() - 0.5) * 0.06, -0.10 - g() * 0.15, 0.10 + g() * 0.18];
+    var sp = R(g, 0.8, 2.2) * (g() < 0.5 ? -1 : 1); s.ang = [sp, (g() - 0.5) * 0.6, (g() - 0.5) * 0.6];
+  } else {                                                    // blown out: toward the camera and down, a little outward
+    var fall = 1 / (1 + r / 0.26), massF = Math.pow(s.mass / ST.med, -0.38);
+    var v0 = (0.45 + 1.5 * fall) * clamp(massF, 0.45, 2.6) * R(g, 0.7, 1.3);
+    var u = g(), fz = u < 0.85 ? (0.25 + 0.55 * g()) : -(0.3 + 0.5 * g());
+    var side = v0 * (0.18 + 0.30 * g());
+    s.vel = [ox * side + (g() - 0.5) * 0.4, oy * side + (g() - 0.5) * 0.4 - 0.15, v0 * fz];
+    var spin = clamp(v0 / (s.radius + 0.02) * 0.22 * R(g, 0.5, 1.6), 0, 40) * clamp(0.045 / s.radius, 0.25, 1.0);
+    var ax = g() - 0.5, ay = g() - 0.5, az = g() - 0.5, al = Math.hypot(ax, ay, az) || 1;
+    s.ang = [ax / al * spin, ay / al * spin, az / al * spin];
+  }
+  s.released = true; s.alive = true;
+}
+// pieces whose time has come (step clock): release, a re-shake per band, dust, the modal ring of each piece, its landing later
+function releaseDue(T){
+  var q = ST.relQ, pings = 0;
+  while (q.length && q[0].tRel <= T){ var s = q.shift(); releaseOne(s, ST.P3);
+    if (s.band > ST.lastBand){ ST.lastBand = s.band; ST.shake2 += 0.012 + 0.005 * rngPhys(); }
+    dustFromRelease(s);
+    if (pings < 5 && (s.radius > 0.03 || rngVoid() < 0.5)){ pings++; sndShardRelease(s, 1.0); }
+    if (rngVoid() < 0.45) sndLanding(s); }
+  if (!q.length && !ST.afterDone && T >= ST.tImpact + AFTER_AT){ ST.afterDone = true; ST.phase = PHASE.AFTER;
+    ST.flight = ST.flight.filter(function(s){ return s.alive; }); meshBuild(ST.flight.concat(ST.teeth)); }
+}
+function stepShardsFlight(list, dt, T){
+  for (var i = 0; i < list.length; i++){ var s = list[i]; if (!s.alive || !s.released) continue;
+    var v = s.vel, p = s.pos, sp = Math.hypot(v[0], v[1], v[2]);
+    v[1] -= GRAV * dt;
+    var kd = (0.22 + 0.014 / s.radius) + sp * (0.12 + 0.004 / s.radius) * 0.5, f = 1 / (1 + dt * kd);
+    v[0] *= f; v[1] *= f; v[2] *= f;
+    if (s.radius < 0.05){ var tq = dt * 0.9 * (0.05 - s.radius) / 0.05; v[0] += fbm(T * 2.1 + i * 0.37, 7) * tq; v[1] += fbm(T * 2.3 + i * 0.41, 8) * tq; }
+    p[0] += v[0] * dt; p[1] += v[1] * dt; p[2] += v[2] * dt;
+    var fa = 1 / (1 + dt * 0.6); s.ang[0] *= fa; s.ang[1] *= fa; s.ang[2] *= fa;
+    qIntegrate(s.q, s.ang, dt);
+    if (p[2] > cam.pos[2] + 0.4 || p[1] < -2.5 || Math.abs(p[0]) > 3 || p[2] < -4) s.alive = false; }
+}
+// the teeth left in the frame: the air the pointer moves pushes on them; past a threshold one cracks (a small
+// sound, a slight give), then splits and falls. It never comes back. Keep stirring and the frame empties.
+function stepTeeth(dt, T){
+  var tl = ST.teeth, changed = false;
+  for (var i = 0; i < tl.length; i++){ var s = tl[i]; if (!s.alive) continue;
+    project(s.pos[0], s.pos[1], s.pos[2], tmpP); var u = tmpP[0] * 0.5 + 0.5, w = tmpP[1] * 0.5 + 0.5;
+    var depthH = (cam.pos[2] - s.pos[2]) * Math.tan(cam.fov / 2) * 2;
+    fieldAt(clamp(u, 0, 1), clamp(w, 0, 1), tmpV); var flow = Math.hypot(tmpV[0], tmpV[1]) * depthH;
+    if (flow > ST.maxFlow) ST.maxFlow = flow;
+    s.stress = s.stress * Math.exp(-dt * 0.7) + Math.max(0, flow - 0.22) * dt * 2.2;
+    var thr = 0.30 * clamp(Math.pow(s.radius / 0.05, 0.5), 0.6, 1.8);
+    if (!s.cracking && s.stress > thr){ s.cracking = T + R(rngVoid, 0.12, 0.30); sndToothCrack(s);
+      var ex = Math.abs(s.c[0]) > Math.abs(s.c[1]) * PW / PH ? 0 : 1; qAxisAngle(s.q, ex, 1 - ex, 0, 0.014 * (rngVoid() < 0.5 ? -1 : 1)); }
+    else if (s.cracking && T >= s.cracking){ detachTooth(s); changed = true; } }
+  if (changed){ ST.teeth = tl.filter(function(s){ return s.alive; }); ST.flight = ST.flight.filter(function(s){ return s.alive; }); meshBuild(ST.flight.concat(ST.teeth)); }
+}
+function detachTooth(s){
+  var g = rngVoid, kids = splitShard(s, g), parts = [];
+  if (kids){ qMat(s.q, tmpM); var m = tmpM;
+    for (var c = 0; c < 2; c++){ var kid = kids[c], lo = kid.localOff, ox = m[0] * lo[0] + m[1] * lo[1], oy = m[3] * lo[0] + m[4] * lo[1], oz = m[6] * lo[0] + m[7] * lo[1];
+      kid.pos = [s.pos[0] + ox, s.pos[1] + oy, s.pos[2] + oz]; kid.q = s.q.slice(); parts.push(kid); } }
+  else { var one = buildShard(s.poly, s.c); if (one){ one.pos = s.pos.slice(); one.q = s.q.slice(); parts.push(one); } }
+  for (var k = 0; k < parts.length; k++){ var p = parts[k], dl = Math.hypot(p.c[0], p.c[1]) + 1e-6, dx = -p.c[0] / dl, dy = -p.c[1] / dl;   // away from the frame, toward the room
+    p.vel = [dx * R(g, 0.05, 0.22) + (g() - 0.5) * 0.08, dy * R(g, 0.05, 0.22) - 0.05, R(g, 0.06, 0.24)];
+    var ax = g() - 0.5, ay = g() - 0.5, az = g() - 0.5, al = Math.hypot(ax, ay, az) || 1, w = R(g, 1.0, 3.0); p.ang = [ax / al * w, ay / al * w, az / al * w];
+    p.released = true; p.alive = true; p.mode = 'burst'; p.tRel = ST.T; p.loose0 = 0.75; ST.flight.push(p); dustFromRelease(p); sndShardRelease(p, 0.8); if (g() < 0.7) sndLanding(p); }
+  s.alive = false; ST.teethGone++;
+}
+
+/* ------------------------------------------------------------------ *
+ *  dust                                                                 *
+ * ------------------------------------------------------------------ */
+var DUST = { cap: 4500, n: 0, pos: null, vel: null, attr: null, mode: null, vboP: gl.createBuffer(), vboA: gl.createBuffer() };
+DUST.pos = new Float32Array(DUST.cap * 3); DUST.vel = new Float32Array(DUST.cap * 3); DUST.attr = new Float32Array(DUST.cap * 2); DUST.mode = new Uint8Array(DUST.cap);
+function dustAdd(x, y, z, vx, vy, vz, size, alpha, mode){ if (DUST.n >= DUST.cap) return; var i = DUST.n++; DUST.pos[i * 3] = x; DUST.pos[i * 3 + 1] = y; DUST.pos[i * 3 + 2] = z; DUST.vel[i * 3] = vx; DUST.vel[i * 3 + 1] = vy; DUST.vel[i * 3 + 2] = vz; DUST.attr[i * 2] = size; DUST.attr[i * 2 + 1] = alpha; DUST.mode[i] = mode; }
+function dustSpawnImpact(P3, count){ var g = rngPhys;
+  for (var i = 0; i < count; i++){ var a = g() * 6.283, r = Math.abs((g() + g() - 1)) * 0.22;
+    var x = clamp(P3[0] + Math.cos(a) * r, -PW, PW), y = clamp(P3[1] + Math.sin(a) * r * 0.8, -PH, PH); var rr = Math.hypot(x - P3[0], y - P3[1]) + 1e-6;
+    var sp = (0.8 + 3.2 / (1 + rr / 0.2)) * R(g, 0.4, 1.4), fz = g() < 0.75 ? R(g, 0.4, 1.3) : -R(g, 0.2, 0.8);
+    dustAdd(x, y, 0, (x - P3[0]) / rr * sp * 0.5 + (g() - 0.5) * 1.6, (y - P3[1]) / rr * sp * 0.5 + (g() - 0.5) * 1.6, sp * fz, 0.3 + g() * 0.9, 0.3 + g() * 0.6, 0); } }
+function dustFromRelease(s){ var g = rngPhys, k = clamp(Math.round(s.area / 0.0009), 2, 14);
+  for (var i = 0; i < k; i++) dustAdd(s.pos[0] + (g() - 0.5) * s.radius * 1.4, s.pos[1] + (g() - 0.5) * s.radius * 1.4, s.pos[2], s.vel[0] * 0.6 + (g() - 0.5) * 0.5, s.vel[1] * 0.6 + (g() - 0.5) * 0.5, s.vel[2] * 0.7 + g() * 0.3, 0.3 + g() * 0.8, 0.25 + g() * 0.5, 0); }
+function dustSpawnAmbient(count){ var g = rngVoid;
+  for (var i = 0; i < count; i++) dustAdd((g() + g() - 1) * 1.15, (g() + g() - 1) * 0.7, R(g, -0.25, 0.55), (g() - 0.5) * 0.01, (g() - 0.5) * 0.01, 0, 0.35 + g() * 0.8, 0.05 + g() * 0.22, 1); }
+function dustStep(dt, T){
+  var p = DUST.pos, v = DUST.vel, at = DUST.attr, md = DUST.mode, n = DUST.n, i, o = 0;
+  for (i = 0; i < n; i++){ var s = i * 3, d = o * 3;
+    if (md[i] === 0){ var sp = Math.hypot(v[s], v[s + 1], v[s + 2]); v[s + 1] -= GRAV * 0.55 * dt; var f = 1 / (1 + dt * (1.2 + sp * 0.9)); v[s] *= f; v[s + 1] *= f; v[s + 2] *= f;
+      v[s] += fbm(T * 1.7 + i * 0.013, 3) * dt * 0.5; v[s + 1] += fbm(T * 1.9 + i * 0.017, 4) * dt * 0.5; p[s] += v[s] * dt; p[s + 1] += v[s + 1] * dt; p[s + 2] += v[s + 2] * dt;
+      if (p[s + 1] < -1.3 || p[s + 2] > cam.pos[2] + 0.3 || Math.abs(p[s]) > 2.2) continue; }                       // gone: dropped from the buffer
+    else { project(p[s], p[s + 1], p[s + 2], tmpP); var u = tmpP[0] * 0.5 + 0.5, w = tmpP[1] * 0.5 + 0.5, depthH = (cam.pos[2] - p[s + 2]) * Math.tan(cam.fov / 2) * 2;
+      fieldAt(clamp(u, 0, 1), clamp(w, 0, 1), tmpV); var a = 1 - Math.exp(-dt * 3.5); v[s] += (tmpV[0] * depthH - v[s]) * a; v[s + 1] += (tmpV[1] * depthH - v[s + 1]) * a; v[s + 2] *= 1 / (1 + dt * 0.5);
+      var f2 = 1 / (1 + dt * 0.15); v[s] *= f2; v[s + 1] *= f2; p[s] += v[s] * dt; p[s + 1] += v[s + 1] * dt; p[s + 2] += v[s + 2] * dt;
+      if (p[s] > 1.3) p[s] -= 2.6; else if (p[s] < -1.3) p[s] += 2.6; if (p[s + 1] > 0.8) p[s + 1] -= 1.6; else if (p[s + 1] < -0.8) p[s + 1] += 1.6; }
+    if (o !== i){ p[d] = p[s]; p[d + 1] = p[s + 1]; p[d + 2] = p[s + 2]; v[d] = v[s]; v[d + 1] = v[s + 1]; v[d + 2] = v[s + 2]; at[o * 2] = at[i * 2]; at[o * 2 + 1] = at[i * 2 + 1]; md[o] = md[i]; }
+    o++; }
+  DUST.n = n = o;
+  gl.bindBuffer(gl.ARRAY_BUFFER, DUST.vboP); gl.bufferData(gl.ARRAY_BUFFER, p.subarray(0, n * 3), gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, DUST.vboA); gl.bufferData(gl.ARRAY_BUFFER, at.subarray(0, n * 2), gl.DYNAMIC_DRAW);
+}
+function dustDraw(prog){ if (!DUST.n) return; var a = prog.a;
+  gl.bindBuffer(gl.ARRAY_BUFFER, DUST.vboP); gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, DUST.vboA); gl.enableVertexAttribArray(a.aAttr); gl.vertexAttribPointer(a.aAttr, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.POINTS, 0, DUST.n); gl.disableVertexAttribArray(a.aAttr); }
+
+/* ------------------------------------------------------------------ *
+ *  audio: everything synthesized, scheduled from the same step clock   *
+ * ------------------------------------------------------------------ */
+var AU = { ctx: null, on: false, LAT: 0.012, lastCursor: -10, cursorCount: 0, cursorWin: 0 };
+function ssCurve(a, b, n){ var c = new Float32Array(n || 48); for (var i = 0; i < c.length; i++) c[i] = a + (b - a) * ss(i / (c.length - 1)); return c; }
+function audioInit(){
+  if (AU.on) return true;
+  var C = window.AudioContext || window.webkitAudioContext; if (!C) return false;
+  var ctx; try { ctx = new C(); } catch (e){ return false; }
+  AU.ctx = ctx;
+  AU.master = ctx.createGain(); AU.master.gain.value = 1;
+  AU.comp = ctx.createDynamicsCompressor(); AU.comp.threshold.value = -14; AU.comp.knee.value = 6; AU.comp.ratio.value = 12; AU.comp.attack.value = 0.003; AU.comp.release.value = 0.15;
+  AU.lim = ctx.createDynamicsCompressor(); AU.lim.threshold.value = -3; AU.lim.knee.value = 0; AU.lim.ratio.value = 20; AU.lim.attack.value = 0.001; AU.lim.release.value = 0.06;
+  AU.out = ctx.createGain(); AU.out.gain.value = 0.85;
+  AU.master.connect(AU.comp); AU.comp.connect(AU.lim); AU.lim.connect(AU.out); AU.out.connect(ctx.destination);
+  var len = Math.floor(ctx.sampleRate * 2), buf = ctx.createBuffer(1, len, ctx.sampleRate), d = buf.getChannelData(0);
+  for (var i = 0; i < len; i++) d[i] = rngAudio() * 2 - 1;
+  AU.noise = buf; AU.on = true;
+  // every one-shot sound goes through this bus: dry, plus a generated room (stereo noise, exponential decay
+  // of 1.2-1.8 s, the highs dying first) at 25 %
+  AU.bus = ctx.createGain(); AU.bus.gain.value = 1; AU.bus.connect(AU.master);
+  try { AU.rev = ctx.createConvolver(); AU.rev.buffer = makeIR(ctx, R(rngAudio, 1.2, 1.8)); AU.revG = ctx.createGain(); AU.revG.gain.value = 0.25; AU.bus.connect(AU.revG); AU.revG.connect(AU.rev); AU.rev.connect(AU.master); } catch (e){ AU.rev = null; }
+  if (ctx.state !== 'running') ctx.resume();
+  return true;
+}
+function makeIR(ctx, decay){ var sr = ctx.sampleRate, n = Math.floor(sr * (decay + 0.1)), buf = ctx.createBuffer(2, n, sr), pre = Math.floor(sr * 0.012);
+  for (var ch = 0; ch < 2; ch++){ var d = buf.getChannelData(ch), y = 0;
+    for (var i = pre; i < n; i++){ var t = (i - pre) / sr, x = rngAudio() * 2 - 1, fc = 900 + 8000 * Math.exp(-t * 1.9), a = 1 - Math.exp(-6.2832 * fc / sr); y += (x - y) * a;
+      d[i] = y * Math.exp(-6.91 * t / decay) * (1 - Math.exp(-t * 400)); } }
+  return buf; }
+function noiseSrc(t, dur){ var s = AU.ctx.createBufferSource(); s.buffer = AU.noise; s.loop = true; s.loopStart = 0; s.loopEnd = 2; s.start(t, rngAudio() * 1.5); s.stop(t + dur + 0.05); return s; }
+function env(t, peak, attack, decay, dest){ var g = AU.ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t + attack); g.gain.exponentialRampToValueAtTime(0.0001, t + attack + decay); g.connect(dest); return g; }
+function panner(x, dest){ if (AU.ctx.createStereoPanner){ var p = AU.ctx.createStereoPanner(); p.pan.value = clamp(x, -1, 1); p.connect(dest); return p; } return dest; }
+// ---- drone + hum (calm/dread) ----
+function droneStart(dread, fade){
+  var ctx = AU.ctx, t = ctx.currentTime + 0.01;
+  var D = AU.dr = { oscs: [], ratios: [0.994, 1.006, 2.003, 0.5], f0: 41 };
+  D.fade = ctx.createGain(); D.fade.gain.setValueAtTime(0.0, t); D.fade.gain.setValueCurveAtTime(ssCurve(0, 1, 64), t, Math.max(0.05, fade)); D.fadeEnd = t + fade;
+  D.dg = ctx.createGain(); D.dg.gain.value = 0.30 + 0.30 * dread;
+  D.filt = ctx.createBiquadFilter(); D.filt.type = 'lowpass'; D.filt.frequency.value = 110 + 650 * Math.pow(dread, 1.5); D.filt.Q.value = 0.9;
+  D.lfo = ctx.createOscillator(); D.lfo.type = 'sine'; D.lfo.frequency.value = 0.07; D.lfoG = ctx.createGain(); D.lfoG.gain.value = 22; D.lfo.connect(D.lfoG); D.lfoG.connect(D.filt.frequency); D.lfo.start(t);
+  var gains = [0.20, 0.20, 0.10, 0.55], types = ['sawtooth', 'sawtooth', 'triangle', 'sine'];
+  for (var i = 0; i < 4; i++){ var o = ctx.createOscillator(); o.type = types[i]; o.frequency.value = D.f0 * (1 + 0.55 * dread) * D.ratios[i]; var g = ctx.createGain(); g.gain.value = gains[i]; o.connect(g); g.connect(D.filt); o.start(t); D.oscs.push(o); }
+  D.filt.connect(D.dg); D.dg.connect(D.fade); D.fade.connect(AU.master);
+  // city hum: brown-ish noise, very low, with a faint "air" band
+  D.hum = noiseSrc(t, 1e6); var lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380; lp.Q.value = 0.5; var hg = ctx.createGain(); hg.gain.value = 0.030;
+  var bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1400; bp.Q.value = 0.8; var ag = ctx.createGain(); ag.gain.value = 0.006;
+  D.hum.connect(lp); lp.connect(hg); hg.connect(D.fade); D.hum.connect(bp); bp.connect(ag); ag.connect(D.fade);
+  // tremor: two beating sub sines, gain follows the visual shake
+  D.tr = ctx.createGain(); D.tr.gain.value = 0; var t1 = ctx.createOscillator(), t2 = ctx.createOscillator(); t1.frequency.value = 30; t2.frequency.value = 31.4; t1.connect(D.tr); t2.connect(D.tr); t1.start(t); t2.start(t); D.tr.connect(AU.master); D.trOsc = [t1, t2];
+}
+function droneSet(dread, shake){
+  var D = AU.dr; if (!D || D.ending) return; var ctx = AU.ctx, now = ctx.currentTime;
+  var f0 = D.f0 * (1 + 0.55 * dread);
+  for (var i = 0; i < 4; i++) D.oscs[i].frequency.setTargetAtTime(f0 * D.ratios[i], now, 0.08);
+  D.filt.frequency.setTargetAtTime(110 + 650 * Math.pow(dread, 1.5), now, 0.08);
+  D.dg.gain.setTargetAtTime(0.30 + 0.30 * dread, now, 0.08);
+  D.tr.gain.setTargetAtTime(Math.min(0.9, shake * 3.2), now, 0.03);
+}
+// the glass is gone: the drone and the through-glass hum go over 3-4 s (smootherstep), never cut
+function droneFadeOut(dur){
+  var D = AU.dr; if (!D || D.ending) return; D.ending = true; var ctx = AU.ctx, t = Math.max(ctx.currentTime + 0.01, D.fadeEnd + 0.01), te = t + dur + 0.1;
+  D.fade.gain.setValueCurveAtTime(ssCurve(1, 0, 64), t, dur); D.tr.gain.setTargetAtTime(0, t, dur * 0.3);
+  D.oscs.forEach(function(o){ o.stop(te); }); D.lfo.stop(te); D.hum.stop(te); D.trOsc.forEach(function(o){ o.stop(te); });
+  setTimeout(function(){ if (AU.dr === D) AU.dr = null; }, (te - ctx.currentTime) * 1000 + 50);
+}
+// ---- cracks ----
+function sndTick(strength, pan){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT;
+  var n = noiseSrc(t, 0.1), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = R(rngAudio, 1800, 6200); bp.Q.value = 14;
+  var g = env(t, 0.55 * strength, 0.002, 0.025 + 0.04 * strength, panner(pan, AU.bus)); n.connect(bp); bp.connect(g);
+}
+function sndCreak(strength, pan){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT;
+  for (var k = 0; k < 2; k++){ var tt = t + k * 0.035, n = noiseSrc(tt, 0.25), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 18;
+    var f1 = R(rngAudio, 900, 1500) / (1 + k * 0.6); bp.frequency.setValueAtTime(f1, tt); bp.frequency.exponentialRampToValueAtTime(f1 * 0.28, tt + 0.16);
+    var g = env(tt, 0.35 * strength, 0.006, 0.17, panner(pan, AU.bus)); n.connect(bp); bp.connect(g); }
+}
+// ---- glass under stress while the cracks run: tiny clicks at the tips, short chirps when a ring closes ----
+function sndStress(strength, pan){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT;
+  var n = noiseSrc(t, 0.03), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = R(rngAudio, 2600, 7000); bp.Q.value = 11;
+  var g = env(t, 0.20 * strength, 0.001, 0.006 + 0.012 * strength, panner(pan, AU.bus)); n.connect(bp); bp.connect(g);
+}
+function sndChirp(strength, pan){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT;
+  var n = noiseSrc(t, 0.14), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 16;
+  var f1 = R(rngAudio, 700, 1300); bp.frequency.setValueAtTime(f1, t); bp.frequency.exponentialRampToValueAtTime(f1 * 0.45, t + 0.09);
+  var g = env(t, 0.13 * strength, 0.004, 0.08, panner(pan, AU.bus)); n.connect(bp); bp.connect(g);
+}
+// ---- the hold: a low groan, rising fast ----
+function sndStrain(dur){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT, d = Math.max(0.15, dur);
+  for (var k = 0; k < 2; k++){ var o = ctx.createOscillator(); o.type = 'sine'; var f = k === 0 ? 92 : 139; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f * 1.65, t + d);
+    o.connect(env(t, k === 0 ? 0.24 : 0.13, 0.03, d * 1.2, AU.master)); o.start(t); o.stop(t + d * 1.2 + 0.3); }
+  var n = noiseSrc(t, d + 0.3), lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(260, t); lp.frequency.exponentialRampToValueAtTime(700, t + d); lp.Q.value = 1.4; n.connect(lp); lp.connect(env(t, 0.14, 0.03, d * 1.2, AU.master));
+}
+// ---- glass rings: modal synthesis. A noise burst through 3-4 narrow band-passes at inharmonic ratios
+// (1 : 1.59 : 2.14 : 2.65, each a little off), the base pitch from the size of the piece, plus a 2-5 ms click.
+var MODAL_R = [1, 1.59, 2.14, 2.65], MODAL_W = [1, 0.55, 0.38, 0.26];
+function modalPing(t, f0, gain, pan, decay){
+  var ctx = AU.ctx, out = panner(pan, AU.bus), n = noiseSrc(t, decay + 0.05), e = env(t, gain, 0.0015, decay, out);
+  for (var k = 0; k < 4; k++){ var f = f0 * MODAL_R[k] * (1 + (rngAudio() - 0.5) * 0.08); if (f > 15000) continue;
+    var bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f; bp.Q.value = R(rngAudio, 30, 80); var g = ctx.createGain(); g.gain.value = MODAL_W[k]; n.connect(bp); bp.connect(g); g.connect(e); }
+  var c = noiseSrc(t, 0.02); c.connect(env(t, gain * 0.8, 0.0005, R(rngAudio, 0.002, 0.005), out));
+}
+function shardF0(s){ return clamp(520 * Math.pow(0.06 / Math.max(s.radius, 0.003), 0.75), 450, 7000); }
+function sndShardRelease(s, k){
+  if (!AU.on) return; var t = AU.ctx.currentTime + AU.LAT + rngAudio() * 0.02, big = clamp(s.radius / 0.08, 0, 1);
+  modalPing(t, shardF0(s) * R(rngAudio, 0.9, 1.1), (0.05 + 0.06 * big) * k, clamp(s.c[0] / PW, -1, 1), R(rngAudio, 0.05, 0.12) + 0.18 * big);
+}
+// the piece lands somewhere below the window a little later: 1-3 bounces, each shorter and softer; small ones add grit
+function sndLanding(s){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT + R(rngAudio, 0.4, 1.2), big = clamp(s.radius / 0.08, 0, 1), pan = clamp(s.c[0] / PW * 0.8 + (rngAudio() - 0.5) * 0.4, -1, 1);
+  var nb = 1 + Math.floor(rngAudio() * 3), gap = R(rngAudio, 0.12, 0.25), g0 = 0.04 + 0.05 * big, f0 = shardF0(s);
+  for (var k = 0; k < nb; k++){ modalPing(t, f0 * R(rngAudio, 0.9, 1.3), g0, pan, (0.04 + 0.16 * big) * R(rngAudio, 0.7, 1.0));
+    if (s.radius < 0.035){ var n = noiseSrc(t, 0.06), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = R(rngAudio, 4000, 8000); bp.Q.value = 3; n.connect(bp); bp.connect(env(t, g0 * 0.8, 0.002, R(rngAudio, 0.02, 0.04), panner(pan, AU.bus))); }
+    t += gap; gap *= 0.6; g0 *= 0.5; }
+}
+function sndToothCrack(s){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT, pan = clamp(s.c[0] / PW, -1, 1);
+  for (var i = 0; i < 3; i++){ var tt = t + i * R(rngAudio, 0.015, 0.04), n = noiseSrc(tt, 0.05), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = R(rngAudio, 2800, 7000); bp.Q.value = 12;
+    n.connect(bp); bp.connect(env(tt, 0.22, 0.001, R(rngAudio, 0.008, 0.02), panner(pan, AU.bus))); }
+  sndChirp(0.6, pan);
+}
+// ---- the impact: a low thud of noise, a broadband click, a sharp crack, then a dense cluster of rings that thins out ----
+function sndImpact(){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + AU.LAT, i;
+  var th = noiseSrc(t, 0.2), lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 150; lp.Q.value = 0.8; th.connect(lp); lp.connect(env(t, 1.1, 0.003, 0.08, AU.bus));
+  var cl = noiseSrc(t, 0.02); cl.connect(env(t, 0.9, 0.0005, R(rngAudio, 0.002, 0.005), AU.bus));
+  var cr = noiseSrc(t, 0.05), cb = ctx.createBiquadFilter(); cb.type = 'bandpass'; cb.frequency.value = 3800; cb.Q.value = 1.4; cr.connect(cb); cb.connect(env(t + 0.002, 0.7, 0.001, 0.028, AU.bus));
+  var dense = R(rngAudio, 0.3, 0.6);
+  for (i = 0; i < 56; i++){ var tk = t + 0.005 + Math.pow(rngAudio(), 1.5) * dense; modalPing(tk, R(rngAudio, 700, 5200), R(rngAudio, 0.03, 0.09), R(rngAudio, -0.9, 0.9), R(rngAudio, 0.05, 0.22)); }
+  for (i = 0; i < 22; i++){ var tk2 = t + dense + Math.pow(rngAudio(), 0.8) * 1.4; modalPing(tk2, R(rngAudio, 600, 4200), R(rngAudio, 0.02, 0.06) * (1 - (tk2 - t) / 2.6), R(rngAudio, -0.9, 0.9), R(rngAudio, 0.08, 0.3)); }
+}
+// ---- after the crash: a very faint ring in the ears, then the outside ----
+function sndTinnitus(){
+  if (!AU.on) return; var ctx = AU.ctx, t = ctx.currentTime + 0.3, o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = R(rngAudio, 4200, 6000);
+  var g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.setValueCurveAtTime(ssCurve(0, 0.010, 32), t, 0.4); g.gain.setValueCurveAtTime(ssCurve(0.010, 0, 64), t + 2.4, 6.0);
+  o.connect(g); g.connect(AU.master); o.start(t); o.stop(t + 8.6);
+}
+// the night outside, with no glass in between: distant traffic (low noise, breathing), wind in the opening
+// (a band of noise swelling and fading, its colour drifting), the air (a faint high band). It never stops.
+function outsideStart(fade, delay){
+  if (!AU.on || AU.outG) return; var ctx = AU.ctx, t = ctx.currentTime + delay + 0.01;
+  var og = AU.outG = ctx.createGain(); og.gain.setValueAtTime(0, ctx.currentTime); og.gain.setValueCurveAtTime(ssCurve(0, 1, 64), t, Math.max(0.05, fade)); og.connect(AU.master);
+  var n = noiseSrc(t, 1e6); AU.outN = n;
+  var lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 240; lp.Q.value = 0.7; var tg = ctx.createGain(); tg.gain.value = 0.075; n.connect(lp); lp.connect(tg); tg.connect(og);
+  var l1 = ctx.createOscillator(); l1.frequency.value = 0.05; var l1g = ctx.createGain(); l1g.gain.value = 0.03; l1.connect(l1g); l1g.connect(tg.gain); l1.start(t);
+  var mb = ctx.createBiquadFilter(); mb.type = 'bandpass'; mb.frequency.value = 900; mb.Q.value = 0.6; var mg = ctx.createGain(); mg.gain.value = 0.012; n.connect(mb); mb.connect(mg); mg.connect(og);
+  var bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 520; bp.Q.value = 0.5; var wg = ctx.createGain(); wg.gain.value = 0.028; n.connect(bp); bp.connect(wg); wg.connect(og);
+  var l2 = ctx.createOscillator(); l2.frequency.value = 0.11; var l2g = ctx.createGain(); l2g.gain.value = 0.016; l2.connect(l2g); l2g.connect(wg.gain); l2.start(t);
+  var l3 = ctx.createOscillator(); l3.frequency.value = 0.037; var l3g = ctx.createGain(); l3g.gain.value = 220; l3.connect(l3g); l3g.connect(bp.frequency); l3.start(t);
+  var hb = ctx.createBiquadFilter(); hb.type = 'bandpass'; hb.frequency.value = 3200; hb.Q.value = 0.4; var hg = ctx.createGain(); hg.gain.value = 0.0045; n.connect(hb); hb.connect(hg); hg.connect(og);
+}
+// a car passing somewhere below: a band of noise sweeping up and down, moving across the stereo field
+function sndCarPass(){
+  if (!AU.on || !AU.outG) return; var ctx = AU.ctx, t = ctx.currentTime + 0.05, dur = R(rngAudio, 2.2, 3.4), dir = rngAudio() < 0.5 ? -1 : 1, pk = R(rngAudio, 0.05, 0.10);
+  var n = noiseSrc(t, dur + 0.2), bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.1; bp.frequency.setValueAtTime(320, t); bp.frequency.exponentialRampToValueAtTime(900, t + dur * 0.5); bp.frequency.exponentialRampToValueAtTime(260, t + dur);
+  var g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.setValueCurveAtTime(ssCurve(0, pk, 48), t, dur * 0.5); g.gain.setValueCurveAtTime(ssCurve(pk, 0, 48), t + dur * 0.5 + 0.01, dur * 0.5);
+  var dest = AU.outG; if (ctx.createStereoPanner){ var p = ctx.createStereoPanner(); p.pan.setValueAtTime(-0.9 * dir, t); p.pan.linearRampToValueAtTime(0.9 * dir, t + dur); p.connect(AU.outG); dest = p; }
+  n.connect(bp); bp.connect(g); g.connect(dest);
+}
+
+/* ------------------------------------------------------------------ *
+ *  timeline                                                             *
+ * ------------------------------------------------------------------ */
+var DT = 1 / 60, TEXT_AFTER = 10.0, AFTER_AT = 6.0;        // the line, seconds after the impact; when the collapse counts as over
+var PHASE = { CALM: 0, DREAD: 1, VIOLENCE: 2, AFTER: 3 };
+var TIER = { shards: 700, dust: 4000 };
+var AUDIO_ALLOWED = !SELF || FROM_T !== null;
+var ST = { phase: 0, pageT: 0, ct: 0, seq: false, T: -1e4, ct3: 0, rate: 1, rateTarget: 1, rateDamp: new Damp2(1, 4.0),
+  taps: [], tapCount: 0, lastTapPage: 0, hintVis: new Damp2(0, 1.6), hintUV: [0.5, 0.5], autoTimes: [], autoArmed: false, tapFlash: null, stars: [],
+  P3: null, P3uv: [0.5, 0.5], net: null, fracture: null, flight: [], teeth: [], relQ: [], events: [], med: 1e-3, teethVisible: 0, teethGone: 0, lastBand: -1,
+  holdStarted: false, holdT0: 0, hold: 0.2, holdEnv: 0, tImpact: 1e9, impactDone: false, afterDone: false,
+  shake: 0, shake2: 0, flash: 0, ca: 0.0012, afterEnv: 0, spd: 0, cov: 0, vib: 0, nextCar: 1e9, lastClick: -1,
+  frame: 0, frozen: false, genMs: 0, genT0: 0, genSteps: 0, gen: null, maxFlow: 0 };
+var FF = false;     // fast-forwarding (no audio, minimal rendering)
+(function initHint(){ var p = screenToPane(H.x, H.y); ST.hintUV = toUV(p[0], p[1]); })();
+
+function onTap(u, v, auto){
+  if (ST.impactDone) return;
+  var pane = screenToPane(u, v), puv = toUV(pane[0], pane[1]); puv[0] = clamp(puv[0], 0, 1); puv[1] = clamp(puv[1], 0, 1);
+  ST.tapCount++; ST.lastTapPage = ST.pageT; ST.hintUV = puv; ST.taps.push(pane); ST.tapFlash = { uv: puv, ct: ST.ct };
+  var pan = puv[0] * 2 - 1;
+  if (ST.tapCount === 1){ if (!auto && AUDIO_ALLOWED && audioInit() && !AU.started){ AU.started = true; droneStart(0, 2.0); } crackChip(puv[0], puv[1], ST.ct, rngFract); sndTick(0.7, pan); }
+  else if (ST.tapCount === 2){ var ns = nearStar(puv[0], puv[1]); if (ns) crackExtend(ns, ST.ct, rngFract); else crackStar(puv[0], puv[1], ST.ct, rngFract, 1.0); sndTick(1.0, pan); sndCreak(0.6, pan); }
+  else if (ST.tapCount === 3){ startSequence(pane, puv); }
+  else if (!ST.impactDone){ crackChip(puv[0], puv[1], ST.ct, rngFract); sndTick(0.8, pan);
+    if (ST.holdStarted) ST.tImpact = ST.T;                       // a tap on the sagging pane: it goes now
+    else ST.rateTarget = Math.min(3, ST.rateTarget + 0.5); }     // a tap while the cracks run: they run faster
+}
+// tap 3: T = 0. The whole network is laid out now (geometry + schedule); the cells are traced over the next steps.
+function startSequence(pane, puv){
+  ST.seq = true; ST.T = 0; ST.ct3 = ST.ct; ST.P3 = pane; ST.P3uv = puv; ST.phase = PHASE.DREAD;
+  sndTick(0.9, puv[0] * 2 - 1); sndCreak(0.9, puv[0] * 2 - 1);
+  ST.genT0 = performance.now();
+  ST.net = buildNetwork(pane, ST.stars, TIER.shards); emitNetwork(ST.net, pane);
+  ST.events = ST.net.events; ST.hold = R(rngFract, 0.15, 0.25);
+  ST.genMs = performance.now() - ST.genT0; ST.gen = generateCells(ST.net);
+  console.log('[surprise] network: ' + ST.net.nRad + ' radials (' + ST.net.nBranch + ' branches), ' + ST.net.nRing + ' rings, ' + ST.net.nCross + ' cross cracks, ' + ST.net.nSeg + ' segments, ' + ST.net.nX + ' crossings fixed, full at T=' + ST.net.tFull.toFixed(2) + ', ' + ST.genMs.toFixed(1) + ' ms');
+}
+// one chunk of cell tracing per step
+function genWork(all){
+  if (!ST.gen) return;
+  var t0 = performance.now(), r;
+  do { r = ST.gen.next(); } while (all && !r.done);
+  ST.genMs += performance.now() - t0;
+  if (!r.done) return;
+  ST.gen = null; ST.fracture = r.value;
+  console.log('[surprise] cells: ' + ST.fracture.cells + ' shards from ' + ST.fracture.faces + ' faces, area error ' + (ST.fracture.areaErr * 100).toFixed(2) + '%, ' + ST.genMs.toFixed(1) + ' ms over ' + ST.genSteps + ' steps');
+}
+// the cracks have run their course: the pane holds for a moment, sagging, the pieces parting a little
+function startHold(){
+  ST.holdStarted = true; ST.holdT0 = ST.T; ST.tImpact = ST.T + ST.hold;
+  renderCity(); freezePane();
+  ST.flight = ST.fracture.shards; var g = rngPhys;
+  for (var i = 0; i < ST.flight.length; i++){ var s = ST.flight[i], rx = s.c[0] - ST.P3[0], ry = s.c[1] - ST.P3[1], r = Math.hypot(rx, ry) + 1e-6;
+    var ax = g() - 0.5, ay = g() - 0.5, az = (g() - 0.5) * 0.3, al = Math.hypot(ax, ay, az) || 1;
+    s.sag = { w: 1 / (1 + r / 0.5), ax: ax / al, ay: ay / al, az: az / al, amp: R(g, 0.012, 0.03), dx: rx / r, dy: ry / r };
+    s.pos = [s.c[0], s.c[1], 0.004]; s.q = [0, 0, 0, 1]; s.alive = true; }
+  meshBuild(ST.flight); sndStrain(ST.hold);
+}
+function qAxisAngle(q, ax, ay, az, ang){ var h = ang * 0.5, sn = Math.sin(h); q[0] = ax * sn; q[1] = ay * sn; q[2] = az * sn; q[3] = Math.cos(h); }
+function holdPose(list, h){
+  for (var i = 0; i < list.length; i++){ var s = list[i], sg = s.sag; if (!sg) continue;
+    s.pos[0] = s.c[0] + sg.dx * 0.006 * h; s.pos[1] = s.c[1] + sg.dy * 0.006 * h - 0.003 * h; s.pos[2] = 0.004 + 0.014 * h * sg.w;
+    qAxisAngle(s.q, sg.ax, sg.ay, sg.az, sg.amp * h); }
+}
+function doImpact(){
+  ST.impactDone = true; ST.phase = PHASE.VIOLENCE; ST.tImpact = ST.T;
+  if (!ST.holdStarted){ ST.holdStarted = true; ST.holdT0 = ST.T; renderCity(); freezePane(); ST.flight = ST.fracture.shards; meshBuild(ST.flight); }
+  scheduleCollapse(ST.flight, ST.P3);
+  dustSpawnImpact(ST.P3, Math.round(TIER.dust * 0.3)); dustSpawnAmbient(Math.round(TIER.dust * 0.1));
+  fluidInitDye(); FL.amb = 0.010;
+  ST.flash = 1.0; ST.nextCar = ST.T + R(rngVoid, 5, 11);
+  sndImpact(); droneFadeOut(R(rngAudio, 3.0, 4.0)); sndTinnitus(); outsideStart(3.0, 0.3);
+}
+// audio joining late (auto-broken piece clicked later, or ?from= resume)
+function audioCatchUp(){
+  if (!AU.on || AU.started) return; AU.started = true;
+  if (!ST.impactDone) droneStart(ST.cov, 0.6); else outsideStart(0.8, 0);
+}
+
+/* ------------------------------------------------------------------ *
+ *  pointer -> fluid force (segment splat), taps                        *
+ * ------------------------------------------------------------------ */
+var PTR = { x: 0.5, y: 0.5, px: 0.5, py: 0.5, active: false, fresh: true };
+function ptrSet(u, v, contact){ if (contact || !PTR.active){ PTR.px = u; PTR.py = v; PTR.active = true; } PTR.x = clamp(u, -0.2, 1.2); PTR.y = clamp(v, -0.2, 1.2); }
+function ptrConsume(dt){
+  if (!PTR.active){ fluidPtr.on = 0; return; }
+  var dx = PTR.x - PTR.px, dy = PTR.y - PTR.py, sp = Math.hypot(dx * cam.asp, dy) / dt;
+  if (sp < 0.01){ fluidPtr.on = 0; PTR.px = PTR.x; PTR.py = PTR.y; return; }
+  fluidPtr.on = 1; fluidPtr.p0 = [PTR.px, PTR.py]; fluidPtr.p1 = [PTR.x, PTR.y];
+  var k = 0.30 * Math.min(1, 0.35 + sp / 2.5);
+  fluidPtr.fx = dx * cam.asp / dt * k; fluidPtr.fy = dy / dt * k; fluidPtr.rad = 0.022 + 0.055 * Math.sqrt(Math.min(1, sp / 1.6));
+  PTR.px = PTR.x; PTR.py = PTR.y;
+}
+// scripted sweep for ?stir: fast S-curve across the hero area, slow partial return, rest
+function stirPath(s, out){ if (s < 0.7){ out[0] = 0.12; out[1] = 0.52; }
+  else if (s < 2.3){ var u = (s - 0.7) / 1.6; out[0] = 0.12 + 0.76 * ss(u); out[1] = 0.52 + 0.20 * Math.sin(u * Math.PI * 1.5); }
+  else if (s < 3.5){ var u2 = (s - 2.3) / 1.2; out[0] = 0.88 - 0.26 * ss(u2); out[1] = 0.32 + 0.18 * ss(u2); }
+  else if (s < 4.2){ var u3 = (s - 3.5) / 0.7; out[0] = 0.62 - 0.58 * ss(u3); out[1] = 0.50 + 0.42 * ss(u3); }
+  else if (s < 5.8){ var u4 = (s - 4.2) / 1.6; out[0] = 0.04 + 0.03 * Math.sin(u4 * 9.0); out[1] = 0.92 - 0.88 * ss(u4); }
+  else if (s < 7.6){ var u5 = (s - 5.8) / 1.8; out[0] = 0.04 + 0.92 * ss(u5); out[1] = 0.04 + 0.03 * Math.sin(u5 * 9.0); }
+  else { out[0] = 0.96; out[1] = 0.04; } return out; }
+
+/* ------------------------------------------------------------------ *
+ *  step: fixed 1/60 s, the one clock for image and sound               *
+ * ------------------------------------------------------------------ */
+function step(){
+  var dt = DT; ST.frame++; ST.pageT += dt;
+  ST.rate = ST.rateDamp.step(ST.rateTarget, dt);
+  var sdt = dt * ST.rate;
+  if (!ST.seq){
+    ST.ct += dt;
+    var idle = ST.pageT - ST.lastTapPage;
+    ST.hintVis.step(idle > 8 ? 1 : 0, dt);
+    if (!ST.autoArmed && idle >= 25 && !(FF && FAST_T !== null && !AUTO)){ ST.autoArmed = true; var rem = 3 - ST.tapCount, offs = [0, 0.9, 1.6]; for (var a = 0; a < rem; a++) ST.autoTimes.push(ST.pageT + offs[a]); }
+    if (ST.tapCount === 0 && FF && TAPS_SET) ST.autoArmed = true;
+    while (ST.autoTimes.length && ST.autoTimes[0] <= ST.pageT + 1e-9){ ST.autoTimes.shift(); var hp = ST.tapCount > 0 ? hintScreen() : [H.x, H.y]; onTap(hp[0], hp[1], true); }
+  } else {
+    ST.hintVis.step(0, dt);
+    ST.T += sdt; ST.ct = ST.ct3 + ST.T;
+    if (ST.gen){ ST.genSteps++; genWork(false); }
+    // the break is a state of the cracks, not a clock: every segment grown and the radials out to (nearly) every edge
+    if (!ST.holdStarted && ST.T >= ST.net.tFull + (ST.net.sidesHit >= 3 ? 0 : 0.5)){ genWork(true); startHold(); }
+    if (ST.holdStarted && !ST.impactDone && ST.T >= ST.tImpact) doImpact();
+    if (ST.impactDone){ releaseDue(ST.T); if (ST.T >= ST.nextCar){ sndCarPass(); ST.nextCar = ST.T + R(rngVoid, 9, 22); } }
+    // the spread: front speed and covered fraction, read off the schedule (nothing here is a timer of its own)
+    if (!ST.impactDone){ var net = ST.net, uu = clamp(ST.T / net.T_SPREAD, 0, 1);
+      ST.spd = ST.holdStarted ? 1 : net.Ed(uu) / net.Ed(1); var cf = ST.holdStarted ? 1 : net.E(uu), ci = Math.min(63.999, cf * 64), i0 = Math.floor(ci); ST.cov = net.covTab[i0] + (net.covTab[i0 + 1] - net.covTab[i0]) * (ci - i0);
+      ST.vib = 0.9 * ST.spd;
+      if (!ST.holdStarted && rngVoid() < 0.45 * ST.spd && ST.T - ST.lastClick > 0.025){ ST.lastClick = ST.T; sndStress((0.3 + 0.7 * ST.spd) * R(rngVoid, 0.5, 1.0), (rngVoid() * 2 - 1) * 0.8); } }
+    else { ST.spd = 0; ST.cov = 1; ST.vib = 0; }
+    while (ST.events.length && ST.events[0].t <= ST.T){ var ev = ST.events.shift(); if (ev.stress) sndStress(ev.stress * (0.35 + 0.65 * ST.spd), ev.pan); if (ev.chirp) sndChirp(ev.chirp * (0.5 + 0.5 * ST.spd), ev.pan); }
+  }
+  var T = ST.T;
+  // envelopes (all smooth; the one allowed jump is the impact; every band of the collapse adds a small re-shake)
+  var postImp = ST.impactDone ? Math.max(0, T - ST.tImpact) : -1;
+  ST.flash = ST.impactDone ? Math.exp(-postImp * 18.0) : 0;
+  ST.shake2 *= Math.exp(-dt * 7.0);
+  ST.shake = ST.impactDone ? 0.075 * Math.exp(-postImp * 2.0) + ST.shake2 : 0;          // nothing shakes before the glass goes
+  ST.ca = 0.0006 + (ST.impactDone ? 0.0035 * Math.exp(-postImp * 4.5) : 0);
+  ST.afterEnv = ST.impactDone ? ss(postImp / 2.5) : 0;
+  ST.holdEnv = ST.impactDone ? 1 : (ST.holdStarted ? ss((T - ST.holdT0) / ST.hold) : 0);
+  if (ST.holdStarted && !ST.impactDone) holdPose(ST.flight, ST.holdEnv);
+  // camera: slow C2 drift + shake (after the impact only) from C2 noise
+  var pt = ST.pageT, ct = ST.ct;
+  var yaw = fbm(pt * 0.09, 31) * 0.0035, pitch = fbm(pt * 0.08, 32) * 0.0025, roll = fbm(pt * 0.06, 33) * 0.0015, px = fbm(pt * 0.07, 34) * 0.006, py = fbm(pt * 0.075, 35) * 0.004;
+  var sh = ST.shake, hf = ct * 13.0;
+  yaw += fbm(hf, 41) * sh; pitch += fbm(hf * 1.07, 42) * sh * 0.8; roll += fbm(hf * 0.9, 43) * sh * 0.5; px += fbm(hf * 1.1, 44) * sh * 0.25; py += fbm(hf * 1.13, 45) * sh * 0.25;
+  cam.yaw = yaw; cam.pitch = pitch; cam.roll = roll; cam.pos[0] = px; cam.pos[1] = py; cam.pos[2] = cam.dist; camUpdate();
+  // pointer and fluid (the air in the opening, once the glass is gone)
+  ptrConsume(dt);
+  var fluidOn = ST.impactDone;
+  if (fluidOn){ fluidStep(sdt, pt); if (FF) fluidReadback(true); } else fluidPtr.on = 0;
+  // physics
+  if (ST.impactDone){ stepShardsFlight(ST.flight, sdt, T); stepTeeth(sdt, T); dustStep(sdt, T); }
+  // audio following the same state
+  if (AU.on && AU.started && AU.dr) droneSet(ST.impactDone ? 1 : ST.cov, Math.min(0.25, ST.shake));
+  // text
+  var lo = ST.impactDone ? ss((T - ST.tImpact - TEXT_AFTER) / 6.0) : 0;
+  if (lo !== ST.lastLo){ ST.lastLo = lo; lineEl.style.opacity = (lo * 0.62).toFixed(4); lineEl.style.transform = 'translate(-50%,-50%) translateY(' + ((1 - lo) * 5).toFixed(2) + 'px)'; }
+}
+function hintScreen(){ var t = ST.taps[ST.taps.length - 1]; project(t[0], t[1], 0, tmpP); return [tmpP[0] * 0.5 + 0.5, tmpP[1] * 0.5 + 0.5]; }
+
+/* ------------------------------------------------------------------ *
+ *  render                                                               *
+ * ------------------------------------------------------------------ */
+function renderCity(){
+  var p = P.city; use(p); bindRT(RT.city); gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  U2f(p, 'uRes', cityW, cityH); U1f(p, 'uT', ST.pageT); U1f(p, 'uSeed', SHADER_SEED);
+  U1f(p, 'uOutScale', SCL_CITY); U1f(p, 'uEnc', CITY_ENC); U1f(p, 'uPx', cityH / 408); U2f(p, 'uPar', -cam.pos[0] * 0.35, -cam.pos[1] * 0.35);
+  U3f(p, 'uAccent', ACCENT[0], ACCENT[1], ACCENT[2]); U4f(p, 'uSign', WIPE.x, WIPE.y - 0.025, 0.085, 0.021);
+  drawQuad(p);
+  gl.bindTexture(gl.TEXTURE_2D, RT.city.tex); gl.generateMipmap(gl.TEXTURE_2D);
+}
+function renderCracks(){
+  bindRT(RT.crack); gl.clearColor(0, 0.5, 0.5, 0.5); gl.clear(gl.COLOR_BUFFER_BIT); gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  if (cracks.dirty) uploadCracks(); if (!cracks.n) return;
+  var p = P.crack; use(p); U1f(p, 'uT', ST.ct); U1f(p, 'uW', 1.05 / paneH); U1f(p, 'uAsp', PW / PH);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cracks.buf); var a = p.a;
+  gl.enableVertexAttribArray(a.aA); gl.vertexAttribPointer(a.aA, 2, gl.FLOAT, false, 36, 0);
+  gl.enableVertexAttribArray(a.aB); gl.vertexAttribPointer(a.aB, 2, gl.FLOAT, false, 36, 8);
+  gl.enableVertexAttribArray(a.aTime); gl.vertexAttribPointer(a.aTime, 2, gl.FLOAT, false, 36, 16);
+  gl.enableVertexAttribArray(a.aCorner); gl.vertexAttribPointer(a.aCorner, 2, gl.FLOAT, false, 36, 24);
+  gl.enableVertexAttribArray(a.aW); gl.vertexAttribPointer(a.aW, 1, gl.FLOAT, false, 36, 32);
+  gl.drawArrays(gl.TRIANGLES, 0, cracks.n * 6);
+  gl.disableVertexAttribArray(a.aB); gl.disableVertexAttribArray(a.aTime); gl.disableVertexAttribArray(a.aCorner); gl.disableVertexAttribArray(a.aW);
+}
+function drawPane(glass, ortho, outScale){
+  var p = P.pane; use(p);
+  gl.uniformMatrix4fv(p.u.uVP, false, cam.vp); U1f(p, 'uOrtho', ortho); U2f(p, 'uPaneHalf', PW, PH);
+  Utex(p, 'uCity', 0, RT.city.tex); Utex(p, 'uCrack', 1, RT.crack.tex);
+  U1f(p, 'uT', ST.pageT); U1f(p, 'uSeqT', ST.seq ? ST.T : -1000); U1f(p, 'uSeed', SHADER_SEED); U1f(p, 'uTreat', TREAT_I); U1f(p, 'uGlass', glass);
+  U1f(p, 'uInScale', 1 / SCL_CITY); U1f(p, 'uOutScale', outScale); U1f(p, 'uEnc', ortho > 0.5 ? PANE_ENC : 0); U1f(p, 'uCityEnc', CITY_ENC); U1f(p, 'uWipeRot', WIPE.rot); U1f(p, 'uAsp', PW / PH); U1f(p, 'uHasMip', 1); U1f(p, 'uPx', cityH / 408);
+  U1f(p, 'uVib', ST.vib); U2f(p, 'uP3', ST.P3uv[0], ST.P3uv[1]); U1f(p, 'uCrush', ST.seq ? ss(ST.T / 0.25) : 0);
+  U3f(p, 'uHint', ST.hintUV[0], ST.hintUV[1], ST.hintVis.get()); var tf = ST.tapFlash; U3f(p, 'uTap', tf ? tf.uv[0] : 9, tf ? tf.uv[1] : 9, tf ? 1 - ss((ST.ct - tf.ct) / 0.15) : 0); U3f(p, 'uCamPos', cam.pos[0], cam.pos[1], cam.pos[2]); U4f(p, 'uWipe', WIPE.x, WIPE.y, WIPE.w, WIPE.h); U2f(p, 'uRes', W, Hh); U1f(p, 'uDbg', DBG === 'fog' ? 1 : DBG === 'blur' ? 2 : 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, paneBuf); gl.enableVertexAttribArray(p.a.aPos); gl.vertexAttribPointer(p.a.aPos, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+function freezePane(){ renderCracks(); bindRT(RT.pane); gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); drawPane(1, 1, SCL_PANE); gl.bindTexture(gl.TEXTURE_2D, RT.pane.tex); gl.generateMipmap(gl.TEXTURE_2D); }
+function drawShards(){
+  var p = P.shard; use(p); gl.uniformMatrix4fv(p.u.uVP, false, cam.vp); Utex(p, 'uPane', 0, RT.pane.tex);
+  U3f(p, 'uCamPos', cam.pos[0], cam.pos[1], cam.pos[2]); U3f(p, 'uLightPos', -0.8, 1.1, 1.0); U3f(p, 'uLight2Dir', 0.6, -0.35, -0.3); U3f(p, 'uHazeCol', 0.0028, 0.0032, 0.0046);
+  U1f(p, 'uPaneScale', 1 / SCL_PANE); U1f(p, 'uFocusZ', 0.0); U1f(p, 'uDofK', 2.0); U1f(p, 'uHazeK', 0.35); U1f(p, 'uHazeD0', cam.dist * 0.8);
+  U1f(p, 'uOutScale', SCL_SCENE); U1f(p, 'uHasMip', 1); U1f(p, 'uCamDist', cam.dist); U1f(p, 'uEnc', PANE_ENC); U1f(p, 'uLeak', ST.impactDone ? 0 : ss(ST.holdEnv) * 0.04); U1f(p, 'uKey', 1.0);
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  meshDraw(p);
+}
+var FRAME = { z: 0.03, th: 0, buf: gl.createBuffer(), data: new Float32Array(48 * 6) };
+function drawFrame(){
+  var hz = (cam.dist - FRAME.z) * Math.tan(cam.fov / 2), wz = hz * cam.asp, t = FRAME.th = 0.022 * 2 * hz;   // the band: 2.2 % of the screen height
+  var d = FRAME.data, o = 0, z = FRAME.z, B = 4.0;
+  var put = function(x, y, dd, nx, ny){ d[o++] = x; d[o++] = y; d[o++] = z; d[o++] = dd; d[o++] = nx; d[o++] = ny; };
+  var quad = function(ax, ay, bx, by, cx, cy, dx, dy, dA, dB, nx, ny){ put(ax, ay, dA, nx, ny); put(bx, by, dA, nx, ny); put(cx, cy, dB, nx, ny); put(ax, ay, dA, nx, ny); put(cx, cy, dB, nx, ny); put(dx, dy, dB, nx, ny); };
+  var ix = wz - t, iy = hz - t, ox = wz, oy = hz;
+  // four sides: the visible band (distance 0 at the inner edge -> t), then a wide skirt beyond it (always covered)
+  quad(-ix, iy, ix, iy, ox, oy, -ox, oy, 0, t, 0, -1);  quad(-ox, oy, ox, oy, B, B, -B, B, t, t, 0, -1);          // top
+  quad(ix, -iy, -ix, -iy, -ox, -oy, ox, -oy, 0, t, 0, 1); quad(ox, -oy, -ox, -oy, -B, -B, B, -B, t, t, 0, 1);    // bottom
+  quad(-ix, -iy, -ix, iy, -ox, oy, -ox, -oy, 0, t, 1, 0); quad(-ox, -oy, -ox, oy, -B, B, -B, -B, t, t, 1, 0);    // left
+  quad(ix, iy, ix, -iy, ox, -oy, ox, oy, 0, t, -1, 0);   quad(ox, oy, ox, -oy, B, -B, B, B, t, t, -1, 0);        // right
+  var p = P.frame; use(p); gl.uniformMatrix4fv(p.u.uVP, false, cam.vp); U1f(p, 'uTh', t); U1f(p, 'uOutScale', SCL_SCENE);
+  gl.bindBuffer(gl.ARRAY_BUFFER, FRAME.buf); gl.bufferData(gl.ARRAY_BUFFER, d, gl.DYNAMIC_DRAW);
+  var a = p.a; gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(a.aD); gl.vertexAttribPointer(a.aD, 1, gl.FLOAT, false, 24, 12);
+  gl.enableVertexAttribArray(a.aN); gl.vertexAttribPointer(a.aN, 2, gl.FLOAT, false, 24, 16);
+  gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.drawArrays(gl.TRIANGLES, 0, 48);
+  gl.disableVertexAttribArray(a.aD); gl.disableVertexAttribArray(a.aN);
+}
+function drawDust(){
+  var p = P.dust; use(p); gl.uniformMatrix4fv(p.u.uVP, false, cam.vp); U1f(p, 'uPtScale', Hh * 0.0085); U1f(p, 'uFocusZ', 0.0); U1f(p, 'uDofK', 2.2);
+  var b = 0.42; U3f(p, 'uCol', 0.42 * b, 0.47 * b, 0.56 * b); U1f(p, 'uOutScale', SCL_SCENE);
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(false); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  dustDraw(p); gl.depthMask(true);
+}
+// the mist in the opening: cold air and dust drifting through, stirred by the pointer
+function drawHaze(){
+  var p = P.haze; use(p); Utex(p, 'uDye', 0, FL.dye[0].tex); U2f(p, 'uTexel', 1 / FL.w, 1 / FL.h); U1f(p, 'uGain', 0.06 * ST.afterEnv); U1f(p, 'uT', ST.pageT); U1f(p, 'uOutScale', SCL_SCENE); U1f(p, 'uAsp', cam.asp);
+  U3f(p, 'uCol', 0.30, 0.37, 0.52); gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); drawQuad(p); gl.disable(gl.BLEND);
+}
+function bloom(){
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  var d = P.down, bl = P.blur;
+  var down = function(src, dst, first){ use(d); Utex(d, 'uTex', 0, src.tex); U2f(d, 'uTexel', 1 / src.w, 1 / src.h); U1f(d, 'uThr', 0.5); U1f(d, 'uInScale', 1 / SCL_SCENE); U1f(d, 'uOutScale', SCL_SCENE); U1f(d, 'uFirst', first ? 1 : 0); bindRT(dst); drawQuad(d); };
+  var blur = function(rt, tmp){ use(bl); Utex(bl, 'uTex', 0, rt.tex); U2f(bl, 'uDir', 1 / rt.w, 0); bindRT(tmp); drawQuad(bl); Utex(bl, 'uTex', 0, tmp.tex); U2f(bl, 'uDir', 0, 1 / rt.h); bindRT(rt); drawQuad(bl); };
+  down(RT.scene, RT.b0, true); blur(RT.b0, RT.b0t); down(RT.b0, RT.b1, false); blur(RT.b1, RT.b1t); down(RT.b1, RT.b2, false); blur(RT.b2, RT.b2t);
+}
+function render(){
+  var ph = ST.phase;
+  if (ST.impactDone && FL.dyeOn) fluidReadback(false);     // the air field for the teeth and the motes, one transfer per frame
+  renderCity();                                            // every frame: the city keeps living on page time
+  if (ph <= PHASE.DREAD) renderCracks();
+  bindRT(RT.scene); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+  if (ph <= PHASE.DREAD && !ST.holdStarted){ drawPane(1, 0, SCL_SCENE); drawFrame(); }
+  else if (ph <= PHASE.DREAD){ gl.depthMask(false); drawPane(0, 0, SCL_SCENE); gl.depthMask(true); drawFrame(); meshUpdate(); drawShards(); }     // the hold: bare opening behind (no depth: the pieces are a hair in front of it), the pieces still in place
+  else { drawPane(0, 0, SCL_SCENE); drawFrame(); if (FL.dyeOn) drawHaze(); meshUpdate(); drawShards(); drawDust(); }   // the opening, the frame, the mist, the pieces (flying, and the teeth left in the frame), the dust
+  gl.disable(gl.BLEND);
+  bloom();
+  var p = P.post; use(p); bindRT(null);
+  Utex(p, 'uScene', 0, RT.scene.tex); Utex(p, 'uB0', 1, RT.b0.tex); Utex(p, 'uB1', 2, RT.b1.tex); Utex(p, 'uB2', 3, RT.b2.tex);
+  U2f(p, 'uRes', W, Hh); U1f(p, 'uCA', ST.ca); U1f(p, 'uFlash', ST.flash);
+  U1f(p, 'uGrain', 0.013); U1f(p, 'uFrame', ST.frame); U1f(p, 'uExposure', 1.0); U1f(p, 'uBlack', 0); U1f(p, 'uInScale', 1 / SCL_SCENE); U1f(p, 'uBloom', 1.0);
+  U3f(p, 'uFlashCol', 0.6 + 0.4 * ACCENT[0], 0.6 + 0.4 * ACCENT[1], 0.6 + 0.4 * ACCENT[2]); U3f(p, 'uAccent', ACCENT[0], ACCENT[1], ACCENT[2]);
+  drawQuad(p);
+  if (DBG){ var tex = DBG === 'city' ? RT.city.tex : DBG === 'dye' ? FL.dye[0].tex : DBG === 'crack' ? RT.crack.tex : RT.scene.tex, sc = DBG === 'city' ? 1 / SCL_CITY : DBG === 'scene' ? 1 / SCL_SCENE : 1;
+    Utex(p, 'uScene', 0, tex); U1f(p, 'uBloom', 0); U1f(p, 'uGrain', 0); U1f(p, 'uCA', 0); U1f(p, 'uFlash', 0); U1f(p, 'uInScale', sc); drawQuad(p); }
+}
+
+/* ------------------------------------------------------------------ *
+ *  input, loop, resize, visibility, self-check                          *
+ * ------------------------------------------------------------------ */
+var resumeWaiting = false;
+canvas.addEventListener('pointerdown', function(e){
+  var u = e.clientX / window.innerWidth, v = 1 - e.clientY / window.innerHeight;
+  ptrSet(u, v, true);
+  if (resumeWaiting){ resumeWaiting = false; if (AUDIO_ALLOWED && audioInit()) audioCatchUp(); startLoop(); return; }
+  if (ST.frozen) return;
+  if (AUDIO_ALLOWED && audioInit()){ if (ST.seq && !AU.started) audioCatchUp(); }
+  if (!ST.impactDone) onTap(u, v, false);
+}, { passive: true });
+canvas.addEventListener('pointermove', function(e){ if (ST.frozen) return; ptrSet(e.clientX / window.innerWidth, 1 - e.clientY / window.innerHeight, false); }, { passive: true });
+var ptrOff = function(){ PTR.active = false; fluidPtr.on = 0; };
+canvas.addEventListener('pointerleave', ptrOff); canvas.addEventListener('pointercancel', ptrOff); canvas.addEventListener('pointerup', function(e){ if (e.pointerType !== 'mouse') ptrOff(); });
+window.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+
+var running = false, lastNow = 0, acc = 0, ema = 1 / 60, slowFrames = 0, renders = 0;
+function frame(now){
+  if (!running) return; requestAnimationFrame(frame);
+  var wall = Math.min(0.1, (now - lastNow) / 1000); lastNow = now; acc += wall;
+  var n = 0; while (acc >= DT && n < 4){ step(); acc -= DT; n++; }
+  if (n === 4 && acc > DT) acc = 0;
+  if (n > 0){ render(); if (++renders % 30 === 0) publishInfo(); }
+  // adapt quality on slow machines
+  ema += (wall - ema) * 0.08;
+  if (ema > 0.0205) slowFrames++; else slowFrames = Math.max(0, slowFrames - 2);
+  if (slowFrames > 120 && resScale > 0.5){ resScale = Math.max(0.5, resScale - 0.15); slowFrames = 0; ema = 1 / 60; allocTargets();
+    if (!ST.seq) TIER = { shards: Math.max(280, Math.round(TIER.shards * 0.7)), dust: Math.max(1500, Math.round(TIER.dust * 0.65)) }; else DUST.n = Math.floor(DUST.n * 0.6);
+    console.log('[surprise] lowering internal resolution to ' + resScale.toFixed(2)); }
+}
+function startLoop(){ if (running) return; running = true; lastNow = performance.now(); acc = 0; requestAnimationFrame(frame); }
+document.addEventListener('visibilitychange', function(){
+  if (document.hidden){ running = false; if (AU.ctx && AU.ctx.state === 'running') AU.ctx.suspend(); }
+  else if (!ST.frozen && !resumeWaiting){ if (AU.ctx && AU.ctx.state === 'suspended' && AU.started) AU.ctx.resume(); startLoop(); }
+});
+var resizeTimer = null;
+window.addEventListener('resize', function(){ clearTimeout(resizeTimer); resizeTimer = setTimeout(function(){ allocTargets(); if (ST.frozen || resumeWaiting) render(); }, 150); });
+
+function fieldMax(){ var m = 0, f = FL.field; for (var i = 0; i < f.length; i += 2){ var s = f[i] * f[i] + f[i + 1] * f[i + 1]; if (s > m) m = s; } return Math.sqrt(m); }
+function publishInfo(){
+  var alive = 0; MESH.list.forEach(function(s){ if (s.alive) alive++; });
+  var teeth = 0; ST.teeth.forEach(function(s){ if (s.alive) teeth++; });
+  window.__info = { gl: GLPATH, phase: ST.phase, T: +ST.T.toFixed(3), pageT: +ST.pageT.toFixed(3), taps: ST.tapCount, shards: alive, teeth: teeth, teethVisible: ST.teethVisible, teethGone: ST.teethGone, pending: ST.relQ.length, dust: DUST.n, fluidStall: FL.stall, fieldValid: FL.valid, cracks: cracks.n, genMs: +ST.genMs.toFixed(1), genSteps: ST.genSteps, genParts: ST.fracture ? ST.fracture.tmarks : null, cells: ST.fracture ? ST.fracture.cells : 0, areaErr: ST.fracture ? ST.fracture.areaErr : null, tFull: ST.net ? +ST.net.tFull.toFixed(3) : null, tSpread: ST.net ? +ST.net.T_SPREAD.toFixed(3) : null, sidesHit: ST.net ? ST.net.sidesHit : null, nSeg: ST.net ? ST.net.nSeg : 0, nX: ST.net ? ST.net.nX : 0, holdStarted: ST.holdStarted, tHold: ST.holdStarted ? +ST.holdT0.toFixed(3) : null, tImpact: ST.tImpact < 1e8 ? +ST.tImpact.toFixed(3) : null, hold: +ST.hold.toFixed(3), holdEnv: +ST.holdEnv.toFixed(3), spd: +ST.spd.toFixed(3), cov: +ST.cov.toFixed(3), afterEnv: +ST.afterEnv.toFixed(3), shake: +ST.shake.toFixed(4), stars: ST.stars.length, rate: +ST.rate.toFixed(3), maxFlow: +ST.maxFlow.toFixed(3), fieldMax: +fieldMax().toFixed(3), P3uv: ST.P3uv.map(function(x){ return +x.toFixed(3); }), hint: [+H.x.toFixed(3), +H.y.toFixed(3)], seed: SEED, accent: ACCENTS[ACCENT_I].name, treatment: TREATS[TREAT_I], res: [W, Hh] };
+}
+function fastForward(targetFn, stirS){
+  FF = true; var guard = 0;
+  for (;;){ var tg = targetFn(); if (tg !== null && ST.pageT >= tg - 1e-6) break; if (guard++ > 600000) break; step(); }
+  if (stirS > 0){ var n = Math.round(stirS / DT), pp = [0, 0]; stirPath(0, pp); ptrSet(pp[0], pp[1], true);
+    for (var k = 1; k <= n; k++){ stirPath(k * DT, pp); ptrSet(pp[0], pp[1], false); step(); } }
+  FF = false;
+}
+
+allocTargets();
+if (FAKE_MX !== null){ ptrSet(FAKE_MX, FAKE_MY === null ? 0.5 : FAKE_MY, true); }
+if (FAST_T !== null || FROM_T !== null){
+  var PP = FAST_P || FROM_P, tt = PP.t, mode = PP.mode;
+  if (!AUTO) ST.autoTimes = TAPS.slice();
+  var page3 = AUTO ? 0 : TAPS[2];
+  var targetFn = function(){
+    if (AUTO || !mode) return Math.max(0, page3 + tt);
+    if (!ST.seq) return null;
+    if (mode === 'h') return page3 + ST.net.tFull + tt;
+    return ST.holdStarted ? page3 + ST.tImpact + tt : null; };
+  fastForward(targetFn, FAST_T !== null ? STIR_S : 0);
+  render(); publishInfo();
+  if (FROM_T !== null){ resumeWaiting = true; console.log('[surprise] paused at T=' + ST.T.toFixed(2) + ' ; click to continue with sound'); }
+  else { ST.frozen = true; window.__frozen = true; }
+} else {
+  startLoop();
+}
+})();
+</script>
+</body>
+</html>

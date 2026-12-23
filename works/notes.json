@@ -1,0 +1,50 @@
+{
+  "it-broke": {
+    "ko": "밤의 도시가 내다보이는 창. 세 번 누르면 깨진다.",
+    "en": "A window over the city at night. Tap it three times and it breaks.",
+    "line": "It broke. The night did not notice.",
+    "scrub": 2.6,
+    "capture": {
+      "seconds": 20,
+      "sweep": [
+        15.5,
+        18
+      ]
+    }
+  },
+  "quicksilver": {
+    "ko": "액체 금속 한 방울. 휘저으면 달아오르고, 놓아두면 다시 모인다.",
+    "en": "A drop of liquid metal. Stir it and it glows with heat. Leave it and it gathers itself again."
+  },
+  "pearl": {
+    "ko": "어두운 진줏빛 액체에서 진주 하나가 떠오른다. 손이 지나가면 물결이 인다.",
+    "en": "A pearl rises out of dark liquid nacre. Pass your hand over it and the surface ripples."
+  },
+  "unfolds": {
+    "ko": "물에 떨어진 잉크 한 방울이 천천히 펼쳐진다. 저으면 흩어졌다가 제자리를 찾는다.",
+    "en": "A drop of ink opens slowly in water. Stir it and it scatters, then finds its way back."
+  },
+  "chrome-and-paint": {
+    "ko": "크롬 위로 물감이 흘러내린다. 손가락으로 밀면 밀린 자리에 금속이 드러난다.",
+    "en": "Paint runs down chrome. Push it aside with a finger and the metal shows through."
+  },
+  "after-hours": {
+    "line": "Someone will sweep this up in the morning.",
+    "ko": "비에 젖은 유리 너머의 간판. 저절로 금이 가고, 깨진 자리에는 먼지만 떠다닌다.",
+    "en": "A sign seen through wet glass. It cracks on its own, and only dust is left drifting."
+  },
+  "abyss": {
+    "ko": "심해로 가라앉는 푸른 잉크. 3분마다 이음매 없이 되풀이된다.",
+    "en": "Blue ink sinking into a trench. It repeats every three minutes, without a seam.",
+    "capture": {
+      "query": "w=1120&h=700",
+      "seconds": 8,
+      "clicks": [],
+      "sweep": null
+    }
+  },
+  "bloom": {
+    "ko": "별똥별이 떨어진 자리에서 꽃 한 송이가 핀다.",
+    "en": "A falling star lands, and a flower comes up."
+  }
+}

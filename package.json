@@ -1,0 +1,16 @@
+{
+  "name": "visuals",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "capture": "node tools/capture.mjs",
+    "build": "node tools/build.mjs",
+    "dev": "node tools/build.mjs && node tools/serve.mjs",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@fontsource-variable/libre-franklin": "5.3.1",
+    "playwright": "1.63.0",
+    "pretendard": "1.3.9"
+  }
+}

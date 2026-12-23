@@ -1,0 +1,62 @@
+name: 전시 올리기
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write        # 찍은 미리보기를 previews/ 에 저장
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0     # 작품이 언제 올라왔는지 알아야 최근 순으로 걸 수 있다
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: 새 작품이 있는지 보기
+        id: check
+        run: echo "count=$(node tools/capture.mjs --check)" >> "$GITHUB_OUTPUT"
+      - name: 촬영 준비
+        if: steps.check.outputs.count != '0'
+        run: |
+          npx playwright install --with-deps chromium
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: 새 작품 찍기
+        run: node tools/capture.mjs
+      - name: 미리보기 저장
+        run: |
+          git add -A previews
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "미리보기 갱신"
+          git pull --rebase --autostash origin main && git push || echo "::warning::미리보기를 저장소에 저장하지 못했어요. 사이트는 그대로 올라가요."
+      - run: node tools/build.mjs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
