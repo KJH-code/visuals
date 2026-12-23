@@ -1,4 +1,20 @@
 {
+  "black-sand": {
+    "ko": "첫 빛이 검은 모래 언덕을 타고 내려온다. 쓸고 지나가면 고랑이 파이고, 바람이 다시 메운다.",
+    "en": "First light comes down a dune of black sand. Sweep across it and it furrows; the wind fills it in again.",
+    "scrub": [1.2, 12],
+    "capture": {
+      "query": "film=1",
+      "seconds": 17,
+      "clicks": [],
+      "sweep": [
+        13.6,
+        16.2
+      ],
+      "poster": 15.9,
+      "loop": 8
+    }
+  },
   "it-broke": {
     "ko": "밤의 도시가 내다보이는 창. 세 번 누르면 깨진다.",
     "en": "A window over the city at night. Tap it three times and it breaks.",
