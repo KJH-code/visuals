@@ -12,7 +12,7 @@ const MAX_REEL = 5;
 const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
 const ease = x => { x = clamp(x); return x * x * x * (x * (x * 6 - 15) + 10); };
 const mix = (a, b, k) => a + (b - a) * k;
-const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const DAWN = 1.9;      // 검정에서 흰색까지 걸리는 스크롤 길이 (화면 높이의 몇 배). 크게 늘리면 site.css 의 --dawn 도 같이 늘린다
 const lang = () => html.dataset.lang;
 const make = (tag, cls, props) => Object.assign(document.createElement(tag), cls ? { className: cls } : {}, props);
 
@@ -74,7 +74,7 @@ class Live {
 }
 
 /* ---------- 상영실: 대표작 → 작아지며 되감기 → 옆으로 ---------- */
-const reel = $('.reel'), stage = $('.stage'), track = $('.track'), hero = $('.hero'), name = $('.name'), bar = $('.bar'), hall = $('.hall'), wall = $('.wall'), door = $('.door');
+const reel = $('.reel'), stage = $('.stage'), track = $('.track'), hero = $('.hero'), name = $('.name'), bar = $('.bar'), wall = $('.wall');
 const first = WORKS[0];
 const screen_ = $('.screen', hero), heroCard = $('.placard', hero);
 let heroClip = null, live = null, panels = [], G = null, viewerOpen = false;
@@ -112,37 +112,27 @@ function measure() {
   const a = panels[0].s, r = { x: panels[0].el.offsetLeft, y: track.offsetTop, w: a.offsetWidth, h: a.offsetHeight };
   const dist = Math.max(0, track.scrollWidth - W);
   // 대표작: 화면을 채운 채 영상이 감기는 구간(watch) → 작아지는 구간(shrink) → 옆으로 지나가는 구간(dist)
-  // → 마지막 작품 뒤에서 문이 들어오며 열리는 구간(enter) → 그 문으로 걸어 들어가는 구간(walk)
-  const hold = H * .06, watch = heroClip ? H * 2.2 : 0, shrink = H * 1.15, walk = H * 1.7;
-  const dh = H * .62, dw = Math.min(dh * .47, W * .4), top = H * .2, gap = parseFloat(getComputedStyle(track).columnGap) || 0;
-  const seat = W * .64, enter = W - track.offsetLeft - parseFloat(getComputedStyle(track).paddingRight) + gap + dw / 2 - seat;   // 문 가운데가 seat 에 올 때까지 옆으로 간다
-  const D = { far: Math.max(.36, dw / W * 1.02), w: dw, h: dh, top, seat, enter, walk, from: hold + watch + shrink + dist, end: hold + watch + shrink + dist + enter + walk };
-  reel.style.height = `${H + D.end}px`; hall.style.marginTop = `${-H}px`; held = null;
-  door.style.cssText = `width:${dw}px;height:${dh}px`;
+  const hold = H * .06, watch = heroClip ? H * 2.2 : 0, shrink = H * 1.15, rest = H * .3;
+  reel.style.height = `${H + hold + watch + shrink + dist + rest}px`;
   // 큰 제목: 화면 폭을 꽉 채우는 배율
   name.style.transform = 'none';
   const nw = name.offsetWidth, gut = name.offsetLeft, big = (W - gut * 2) / nw;
-  G = { W, H, r, dist, hold, watch, shrink, D, big, gut, ny: name.offsetTop, s1: Math.max(r.w / W, r.h / H), top: reel.offsetTop };
+  G = { W, H, r, dist, hold, watch, shrink, big, gut, ny: name.offsetTop, s1: Math.max(r.w / W, r.h / H), top: reel.offsetTop };
   render(true);
 }
 
 const [scrubMin, scrubMax] = [].concat(first?.scrub ?? []);
-let cur = -1, was = 0, scrubFrom = null, seekTo = null, inside = false, rawWas = 0, held = null;
+let cur = -1, was = 0, scrubFrom = null, seekTo = null;
 function render(force) {
   if (!G) return;
-  const raw = Math.max(0, scrollY - G.top), end = G.D.end;
+  const goal = clamp(scrollY - G.top, 0, G.hold + G.watch + G.shrink + G.dist + G.H * 2.5);
   const now = performance.now(), dt = Math.min(now - was, 1000); was = now;      // 주사율이 높은 화면에서도 따라가는 빠르기가 같다
-  if (raw < end) inside = false;
-  if (cur >= 0 && Math.abs(raw - cur) > G.H * 2.5) { cur = raw - Math.sign(raw - cur) * G.H * 2.5; rawWas = raw; }      // 멀리 건너뛰면(End 키, 스크롤 막대) 중간을 다 보여 주지 않는다
-  if (cur < 0 || force || inside) { cur = raw; inside = raw >= end; }            // 전시장 안에서는 브라우저 스크롤 그대로
-  else if (cur >= end && raw >= end) {                                         // 문을 막 지났으면, 뒤처진 만큼을 서서히 따라잡고 넘겨준다
-    const lag = (rawWas - cur) * Math.exp(-dt / 220); cur = Math.max(end, raw - lag); inside = Math.abs(raw - cur) < .5;
-  } else { cur = mix(cur, raw, 1 - Math.exp(-dt / 130)); if (Math.abs(cur - raw) < .3) { cur = raw; inside = raw >= end; } }
-  rawWas = raw;
+  if (cur >= 0 && Math.abs(goal - cur) > G.H * 2.5) cur = goal - Math.sign(goal - cur) * G.H * 2.5;      // 멀리 건너뛰면(End 키, 스크롤 막대) 중간을 다 보여 주지 않는다
+  cur = cur < 0 || force ? goal : mix(cur, goal, 1 - Math.exp(-dt / 130)); if (Math.abs(cur - goal) < .3) cur = goal;
 
   const run = cur - G.hold, w = G.watch ? clamp(run / G.watch) : 1;
-  const p = clamp((run - G.watch) / G.shrink), k = ease(p), x = -clamp(run - G.watch - G.shrink, 0, G.dist + G.D.enter);
-  const inReel = cur < G.D.end;
+  const p = clamp((run - G.watch) / G.shrink), k = ease(p), x = -clamp(run - G.watch - G.shrink, 0, G.dist);
+  const inReel = scrollY < reel.offsetHeight;
 
   // 대표작: 전체 화면 → 첫 번째 칸
   const s = mix(1, G.s1, k), cx = mix(G.W / 2, G.r.x + G.r.w / 2, k) + x, cy = mix(G.H / 2, G.r.y + G.r.h / 2, k);
@@ -151,9 +141,8 @@ function render(force) {
   screen_.style.clipPath = `inset(${iy}px ${ix}px)`;
   G.now = { s, cx, cy };
   heroCard.style.opacity = 1 - clamp(run / (G.H * .24));
-  const walk = through(raw);
-  track.style.transform = walk.s > 1 ? `translate(${walk.cx}px,${walk.cy - G.r.y}px) scale(${walk.s}) translate(${x - walk.x0}px,${G.r.y - walk.cy}px)` : `translate3d(${x}px,0,0)`;
-  track.style.opacity = clamp((p - .55) / .4) * walk.dim; hero.style.opacity = walk.dim; hero.style.visibility = track.style.visibility = walk.dim ? '' : 'hidden';
+  track.style.transform = `translate3d(${x}px,0,0)`;
+  track.style.opacity = clamp((p - .55) / .4);
   track.style.pointerEvents = p > .9 ? '' : 'none';
 
   // 제목: 화면 폭 가득 → 위 띠의 이름 자리. 영상이 감기는 동안 먼저 물러나서 작품을 가리지 않는다
@@ -184,39 +173,11 @@ function render(force) {
     if (inReel && p > .5 && Math.abs(c) < .78 && !viewerOpen) play(v); else pause(v);
   }
 
-  bar.classList.toggle('over', p > .72 && (walk.o === 0 || walk.k === 1)); bar.classList.toggle('cross', walk.o > 0 && walk.k < 1);
+  // 마지막 작품에서 멈춘 뒤 아래로 내려가는 동안 흑 → 회 → 백
+  lights((run - G.watch - G.shrink - G.dist) / (G.H * DAWN)); bar.classList.toggle('over', p > .72);
 }
-
-/* ---------- 상영실 → 전시장: 문이 열리고, 문 너머의 진짜 전시장으로 걸어 들어간다 ---------- */
-let passed = '';
-// 문을 지나는 동안 전시장을 화면에 고정한다. 스크롤을 거슬러 옮기면 빠르게 굴릴 때 떨린다
-function hold(on) {
-  if (held === on) return; held = on;
-  hall.style.height = ''; wall.style.position = wall.style.width = '';
-  if (on) { const h = wall.offsetHeight; hall.style.height = h + 'px'; wall.style.position = 'fixed'; wall.style.width = G.W + 'px'; }
-}
-function through(raw) {
-  const { W, H, D } = G, a = clamp((cur - D.from) / D.enter), t = clamp((cur - D.from - D.enter) / D.walk), k = t * t * (3 - 2 * t);
-  const o = a <= 0 ? 0 : mix(.05, 1, smooth((a - .3) / .7));                          // 문이 열린 정도
-  const cy = H * .5, x0 = D.seat + (1 - a) * D.enter, cx = mix(x0, W / 2, k);           // 걸어가면서 문이 정면으로 온다
-  const full = 1.04 * Math.max(W / D.w, cy / (cy - D.top), (Math.max(H, innerHeight) - cy) / (D.top + D.h - cy)), s = full ** k;
-  const state = a <= 0 ? 'dark' : k >= 1 ? 'lit' : 'door';
-  html.classList.toggle('lit', state === 'lit');
-  if (state !== 'door') {
-    if (passed !== state) { door.style.visibility = 'hidden'; wall.style.clipPath = ''; }
-    wall.style.visibility = state === 'dark' && D.end - raw < Math.max(H, innerHeight) ? 'hidden' : '';      // 휙 내렸을 때 문보다 먼저 보이지 않게
-    const chase = state === 'lit' && !inside; hold(chase); wall.style.transform = chase ? `translateY(${D.end - cur}px)` : '';
-    passed = state; return { o, k, s, cx, cy, x0, dim: state === 'lit' ? 0 : 1 };
-  }
-  passed = state; hold(true); door.style.visibility = 'visible'; wall.style.visibility = '';
-  const l = cx - D.w * s / 2, y = cy - (cy - D.top) * s, w = D.w * s * o, h = D.h * s;
-  door.style.transform = `translate(${l}px,${y}px) scale(${s})`; door.style.setProperty('--o', o.toFixed(3)); door.style.setProperty('--k', k.toFixed(3));
-  // 문 너머: 멀리 작게(far) 보이던 전시장이 다가와 제 크기가 되고, 거기서 그대로 스크롤이 이어진다
-  const z = D.far ** (1 - k), lx = mix(D.w / 2 / D.far, W / 2, k), ly = mix(H * .62, H / 2, k), tx = cx - lx * z, ty = cy - ly * z;
-  wall.style.transform = `translate(${tx}px,${ty}px) scale(${z})`;
-  const X = v => ((v - tx) / z).toFixed(1) + 'px', Y = v => ((v - ty) / z).toFixed(1) + 'px';
-  wall.style.clipPath = `polygon(${X(l)} ${Y(y)},${X(l + w)} ${Y(y)},${X(l + w)} ${Y(y + h)},${X(l)} ${Y(y + h)})`;
-  return { o, k, s, cx, cy, x0, dim: 1 - smooth((k - .08) / .55) };
+function lights(t) {
+  const k = clamp(t); html.style.setProperty('--lux', k.toFixed(4)); html.classList.toggle('lit', k > .58);      // .58: 밝은 글자와 어두운 글자가 똑같이 읽히는 회색
 }
 
 /* ---------- 전시장: 가리키면 재생 (손가락 화면에서는 가운데 온 것만) ---------- */
@@ -281,6 +242,7 @@ async function open(id, { from = null, push = true } = {}) {
   const w = byId.get(id); if (!w || busy) return; busy = true; origin = from; viewerOpen = true;
   const rect = from && screenOf(id), video = from && $('video', from === hero || from.classList.contains('panel--hero') ? hero : from);
   if (push) history.pushState({ id, inside: true }, '', at(w.id + '/'));
+  // --sb: 스크롤 막대가 사라져도 뒤 화면이 밀리지 않게 그 폭만큼 비워 둔다
   html.style.setProperty('--sb', innerWidth - html.clientWidth + 'px'); html.classList.add('locked', 'viewing'); viewer.hidden = false; $$('main,.bar,.foot').forEach(e => { e.inert = true; });
   const fromLive = from === hero && live && cur < 4;
   const s = current = slideFor(w, video && !fromLive ? video.currentTime : undefined);
@@ -352,7 +314,7 @@ const onWheel = e => {    // 트랙패드로 옆으로 밀면 다음 작품
 addEventListener('keydown', onKey);
 addEventListener('scroll', () => {
   const d = scrollY - lastY; if (Math.abs(d) < 6) return; lastY = scrollY;
-  bar.classList.toggle('away', d > 0 && html.classList.contains('lit'));
+  bar.classList.toggle('away', d > 0 && html.classList.contains('lit') && wall.getBoundingClientRect().top < -innerHeight * .4);
 }, { passive: true });
 viewer.addEventListener('pointermove', stir, { passive: true }); viewer.addEventListener('wheel', onWheel, { passive: true });
 $('.vclose').addEventListener('click', leave); $('.vprev').addEventListener('click', () => go(-1)); $('.vnext').addEventListener('click', () => go(1));
@@ -376,6 +338,6 @@ measure(); document.fonts?.ready.then(measure);
 let rw = 0; addEventListener('resize', () => { if (TOUCH && innerWidth === rw) return; rw = innerWidth; measure(); });   // 휴대폰 주소창이 접힐 때마다 다시 재지 않는다
 rw = innerWidth;
 (function loop() { render(); requestAnimationFrame(loop); })();
-if (STILL || !hero) { const f = () => { bar.classList.toggle('over', scrollY > innerHeight * .8); html.classList.toggle('lit', wall.getBoundingClientRect().top < 40); }; addEventListener('scroll', f, { passive: true }); f(); }
+if (STILL) { const f = () => { bar.classList.toggle('over', scrollY > innerHeight * .8); html.classList.toggle('lit', wall.getBoundingClientRect().top < 40); }; addEventListener('scroll', f, { passive: true }); f(); }
 if (html.dataset.open) { viewerOpen = true; history.replaceState({ id: html.dataset.open }, ''); open(html.dataset.open, { push: false }); }
 if (/[?&]debug/.test(location.search)) window.__site = { get state() { return { cur, G, live: live && { paused: live.paused, elapsed: live.elapsed }, busy, id: current?.w.id }; } };
