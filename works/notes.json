@@ -1,4 +1,18 @@
 {
+  "tidal": {
+    "ko": "별 하나가 블랙홀에 너무 가까이 다가간다. 찢기고, 꺼지고, 그 잔해가 다시 타오른다. 손을 움직이면 물질이 끌려온다.",
+    "en": "A star strays too close to a black hole. It is torn apart, goes dark, and what is left of it catches fire again. Move your hand and the matter follows.",
+    "line": "its last light is still falling",
+    "scrub": [20, 29.5],
+    "capture": {
+      "query": "n=131072",
+      "seconds": 52,
+      "clicks": [],
+      "sweep": null,
+      "poster": 27.6,
+      "loop": 22
+    }
+  },
   "black-sand": {
     "ko": "첫 빛이 검은 모래 언덕을 타고 내려온다. 쓸고 지나가면 고랑이 파이고, 바람이 다시 메운다.",
     "en": "First light comes down a dune of black sand. Sweep across it and it furrows; the wind fills it in again.",

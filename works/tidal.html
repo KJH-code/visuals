@@ -1,0 +1,1286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#04050a">
+<title>tidal</title>
+<style>
+html,body{margin:0;height:100%;background:#04050a;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#quiet{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#8d867c;font:15px/1.6 ui-serif,Georgia,serif;letter-spacing:.04em}
+#line{position:fixed;left:0;right:0;bottom:max(7.5vh,env(safe-area-inset-bottom));text-align:center;opacity:0;color:#b9ab97;font:400 clamp(11px,.95vw,16px)/1.5 ui-serif,"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;letter-spacing:.34em;text-indent:.34em;pointer-events:none;user-select:none;-webkit-user-select:none;will-change:opacity,transform}
+@media (max-width:640px){#line{letter-spacing:.16em;text-indent:.16em}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="line">its last light is still falling</div>
+<div id="quiet">This piece needs WebGL2 to run.</div>
+<script>
+(() => {
+'use strict';
+
+// ─────────────────────────────────────────────────────────── 설정
+// 단위 G=c=M=1. 지평선 r=2, 원반 평면 y=0.
+const Q = new URLSearchParams(location.search);
+const num = (k, d) => { const s = Q.get(k), v = s === null || s === '' ? NaN : Number(s); return Number.isFinite(v) ? v : d; };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const OPT = {
+  t: Q.has('t') ? Math.max(0, num('t', 0)) : null,
+  stir: Math.max(0, num('stir', 0)),
+  mx: num('mx', null), my: num('my', null),
+  n: clamp(Math.floor(num('n', 262144)), 1, 1 << 21),
+  dpr: num('dpr', null),
+  free: Q.get('free') === '1',
+  debug: Q.get('debug') === '1',
+  nofloat: Q.get('nofloat') === '1',
+};
+const P = {
+  r0: 38, E2: 0.96, rp: 8.5,          // 별 궤도
+  m: 0.02 * (2 / 3) ** 3, R: 2, eps: 0.59 * 2, // 별 질량, 반지름, 플러머 길이 (조석 반지름 R/∛m = 11.05)
+  kdis: 0.02,                         // 구속 질량이 풀리는 빠르기
+  nu: 0.08, cs: 0.02, rcs: 4, kr: 3, alpha: 0.02, tc: 120,
+  hMin: 0.03, hMax: 0.06, hq: 0.1,    // 원반 두께 H/r 범위와 q→수직 분산 비율
+  G: 256, ext: 40, W: 1e5,            // 충돌 격자
+  rIn: 2.08, rOut: 62, rv: 0.002, flowT: 8, // 재순환
+  rate: 65, rateIdle: 45, slow: 0.45, sub: 2,
+  ro: 90,                             // 관측자
+  curM: 0.5, curEps: 1.2, curY: 0.5, curV: 12, // 커서 질량, 완화, 높이, 반응 속도(단위/초)
+};
+const STAR_K = 3 / P.R; // 별의 그림은 반지름 3을 기준으로 맞췄다: 별에서 잰 거리를 이 배율로 읽는다
+const STEP = 1 / 60;
+const TAU = Math.PI * 2;
+const view = { w: 1, h: 1, cw: 1, ch: 1, aspect: 1, scale: 1 };
+
+const smoother = (a, b, t) => { t = clamp((t - a) / (b - a), 0, 1); return t * t * t * (t * (6 * t - 15) + 10); };
+// 한 단계 더 매끄러운 7차 곡선: 저크까지 0에서 시작하고 끝난다
+const smoothest = (a, b, t) => { t = clamp((t - a) / (b - a), 0, 1); return t * t * t * t * (35 + t * (-84 + t * (70 - 20 * t))); };
+// 시계가 둘이다. T = 화면 시계(초, ?t=도 이것), t = 이야기 시각.
+// 시뮬레이션은 pace(T) M/s로 나아가고 이야기 시각은 dt = dM/rate(t)로 따라간다.
+// 물리 사건에 묶인 연출 창은 t로, 카메라·페이드·문구·떠다님은 T로 건다. 느릴수록 크게 보인다.
+// 정적·노출·카메라·커서(grip)와 별의 구가 걷히는 T 창은 이 곡선에 맞춰 잰 값이다: pace를 바꾸면 함께 옮긴다.
+// T 22~29에 가장 느리다. 별이 블랙홀 바로 뒤를 지날 때 렌즈가 상의 움직임을 몇 배로 키우므로, 여기서 늦춰야 화면에서도 느리다.
+const pace = T => 21 - 12.5 * smoother(8, 17.5, T) - 5.5 * smoother(20, 23, T) + 21 * smoother(27.5, 35.5, T) - 11 * smoother(43, 60, T);
+// 이야기 시각 1초에 지나는 M. 노출(획 길이)도 이것을 따른다.
+const rate = t => (P.rate + (P.rateIdle - P.rate) * smoother(15, 45, t))
+  * (1 - P.slow * (smoothest(2.9, 5.7, t) - smoothest(5.8, 8.6, t)));
+
+function mulberry(seed) {
+  let s = seed | 0;
+  return () => { s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+
+// ─────────────────────────────────────────────────────────── 빛: 영측지선과 표 (R1)
+// u=1/r, u''=-u+3u². φ는 관측자 축에서 잰 각.
+const core = (() => {
+  const uo = 1 / P.ro, BC = 3 * Math.sqrt(3), PH = 3 * Math.PI;
+  const NB = 512, NPH = 769, NR = 512, BMAX = 88, WC = 0.35, RMAX = 64;
+  const v0 = b => Math.sqrt(Math.max(0, 1 / (b * b) - uo * uo * (1 - 2 * uo)));
+  let U = 0, V = 0; // rk4 한 걸음의 결과
+  function rk4(u, v, h) {
+    const h2 = h / 2;
+    const a1 = -u + 3 * u * u, v2 = v + h2 * a1, u2 = u + h2 * v;
+    const a2 = -u2 + 3 * u2 * u2, v3 = v + h2 * a2, u3 = u + h2 * v2;
+    const a3 = -u3 + 3 * u3 * u3, v4 = v + h * a3, u4 = u + h * v3;
+    const a4 = -u4 + 3 * u4 * u4;
+    U = u + h / 6 * (v + 2 * v2 + 2 * v3 + v4);
+    V = v + h / 6 * (a1 + 2 * a2 + 2 * a3 + a4);
+  }
+  // 광선 하나를 끝까지: {captured, phi, u, v}. phi는 포획 또는 탈출한 각.
+  function trace(b, h = 0.002, phiMax = 60) {
+    let u = uo, v = v0(b), ph = 0;
+    while (ph < phiMax) {
+      rk4(u, v, h);
+      if (U <= 0) return { captured: false, phi: ph + h * u / (u - U), u: 0, v: V };
+      if (U >= 0.5) return { captured: true, phi: ph + h * (0.5 - u) / (U - u), u: 0.5, v: V };
+      u = U; v = V; ph += h;
+    }
+    return { captured: null, phi: ph, u, v };
+  }
+  function criticalB() {
+    let lo = 4, hi = 7;
+    for (let i = 0; i < 44; i++) { const m = (lo + hi) / 2; if (trace(m, 0.005, 40).captured) lo = m; else hi = m; }
+    return (lo + hi) / 2;
+  }
+  // 휨각 = 탈출각 - 평평한 공간의 탈출각
+  const deflection = b => trace(b, 0.001).phi - (Math.PI - Math.asin(b * uo));
+
+  // b축은 b_c 근처가 촘촘한 세제곱. 표에는 b-b_c를 쓴다: float32에서도 b_c 옆 자릿수가 산다.
+  const wToDb = w => { if (w < WC) { const s = (WC - w) / WC; return -BC * s * s * s; } const s = (w - WC) / (1 - WC); return (BMAX - BC) * s * s * s; };
+  const dbToW = d => d < 0 ? WC * (1 - Math.cbrt(Math.min(1, -d / BC))) : WC + (1 - WC) * Math.cbrt(Math.min(1, d / (BMAX - BC)));
+  const sToR = s => 2 + (RMAX - 2) * s * s, rToS = r => Math.sqrt(clamp((r - 2) / (RMAX - 2), 0, 1));
+
+  // 표 A: (b, φ) → (b·u, b·u'). b를 곱해 두면 b→0에서도 매끄럽다.
+  const A = new Float32Array(NB * NPH * 2), Esc = new Float32Array(NB);
+  const dPh = PH / (NPH - 1);
+  function buildA() {
+    const S = 4, h = dPh / S;
+    for (let i = 0; i < NB; i++) {
+      const b = Math.max(1e-3, BC + wToDb(i / (NB - 1)));
+      let u = uo, v = v0(b), out = 0;
+      for (let k = 0; k < NPH; k++) {
+        const o = (k * NB + i) * 2;
+        A[o] = b * u; A[o + 1] = b * v;
+        for (let s = 0; s < S; s++) {
+          // 탈출·포획 뒤에는 접선으로 늘려 경계 양옆의 보간을 매끄럽게 한다
+          if (out) { u += v * h; continue; }
+          rk4(u, v, h); u = U; v = V;
+          if (u <= 0 || u >= 0.5) out = 1;
+        }
+      }
+      const e = trace(b, 0.01, 40);
+      Esc[i] = e.captured === false ? e.phi : -1; // -1 = 포획
+    }
+  }
+  function sampleA(db, ph) {
+    const x = clamp(dbToW(db), 0, 1) * (NB - 1), y = clamp(ph / PH, 0, 1) * (NPH - 1);
+    const i = Math.min(NB - 2, Math.floor(x)), j = Math.min(NPH - 2, Math.floor(y)), fx = x - i, fy = y - j;
+    const o = (j * NB + i) * 2, q = o + NB * 2, b = Math.max(1e-3, BC + db);
+    const L = c => ((A[o + c] * (1 - fx) + A[o + 2 + c] * fx) * (1 - fy) + (A[q + c] * (1 - fx) + A[q + 2 + c] * fx) * fy) / b;
+    return [L(0), L(1)];
+  }
+  // 표 B: (r, ψ) → b-b_c. 고정 φ에서 u는 b에 대해 단조 감소.
+  const B = new Float32Array(NR * NPH);
+  function buildB() {
+    for (let k = 0; k < NPH; k++) {
+      let j = 0;
+      const row = k * NB * 2;
+      for (let i = 0; i < NR; i++) {
+        const ut = 1 / sToR(i / (NR - 1));
+        if (k === 0) { B[i] = -BC; continue; } // ψ=0: 정면
+        const f = n => A[row + n * 2] - ut * Math.max(1e-3, BC + wToDb(n / (NB - 1)));
+        while (j < NB - 2 && f(j + 1) > 0) j++;
+        const a0 = A[row + j * 2], a1 = A[row + j * 2 + 2];
+        let lo = 0, hi = 1;
+        for (let it = 0; it < 18; it++) {
+          const m = (lo + hi) / 2;
+          if (a0 + (a1 - a0) * m - ut * (BC + wToDb((j + m) / (NB - 1))) > 0) lo = m; else hi = m;
+        }
+        B[k * NR + i] = wToDb((j + (lo + hi) / 2) / (NB - 1));
+      }
+    }
+  }
+  function sampleB(r, psi) {
+    const x = rToS(r) * (NR - 1), y = clamp(psi / PH, 0, 1) * (NPH - 1);
+    const i = Math.min(NR - 2, Math.floor(x)), j = Math.min(NPH - 2, Math.floor(y)), fx = x - i, fy = y - j, o = j * NR + i;
+    return (B[o] * (1 - fx) + B[o + 1] * fx) * (1 - fy) + (B[o + NR] * (1 - fx) + B[o + NR + 1] * fx) * fy;
+  }
+  // 표 없이 다시 푼 b. 표의 꺾은선 보간은 카메라가 별을 좇을 때 잔떨림이 된다
+  function solveB(r, psi) {
+    const n = Math.max(40, Math.ceil(psi / 0.01)), h = psi / n;
+    const miss = b => { let u = uo, v = v0(b); for (let i = 0; i < n; i++) { rk4(u, v, h); u = U; v = V; } return u - 1 / r; };
+    let b0 = BC + sampleB(r, psi), b1 = b0 * 1.0005 + 1e-4, f0 = miss(b0), f1 = miss(b1);
+    for (let i = 0; i < 5 && Math.abs(f1 - f0) > 1e-15; i++) { const b = b1 - f1 * (b1 - b0) / (f1 - f0); b0 = b1; f0 = f1; b1 = b; f1 = miss(b); }
+    return b1;
+  }
+  buildA(); buildB();
+
+  // 편이 g. p, v=dx/dτ, n=카메라 방향(단위 벡터). image 0 = 1차 상, 1 = 2차 상 (R3과 같은 식)
+  function gFactor(p, v, n, image = 0) {
+    const r = Math.hypot(...p), h = p.map(c => c / r), c = clamp(dot(h, n), -1, 1);
+    let e = h.map((q, i) => q - c * n[i]);
+    const el = Math.hypot(...e);
+    e = el > 1e-9 ? e.map(q => q / el) : norm(cross(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+    let ph = Math.acos(c);
+    if (image) { e = e.map(q => -q); ph = TAU - ph; }
+    const db = sampleB(r, ph), b = BC + db, du = sampleA(db, ph)[1];
+    const f = 1 - 2 / r, vr = dot(v, h), l = cross(p, v), L2 = dot(l, l);
+    const E = Math.sqrt(f * (1 + L2 / (r * r)) + vr * vr);
+    const ephi = n.map((q, i) => -Math.sin(ph) * q + Math.cos(ph) * e[i]);
+    const w = E / f - b * du * vr / f + b / r * dot(v, ephi);
+    return 1 / (Math.sqrt(1 - 2 * uo) * w);
+  }
+  return { BC, PH, NB, NPH, NR, BMAX, WC, RMAX, A, B, Esc, trace, criticalB, deflection, sampleA, sampleB, solveB, gFactor };
+})();
+
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function norm(a) { const l = Math.hypot(...a); return a.map(c => c / l); }
+
+// ─────────────────────────────────────────────────────────── 별 중심 (CPU, P2)
+const STAR_L = Math.sqrt((P.E2 / (1 - 2 / P.rp) - 1) * P.rp * P.rp);
+function newStar() {
+  const f = 1 - 2 / P.r0;
+  return { x: P.r0, z: 0, vx: -Math.sqrt(Math.max(0, P.E2 - f * (1 + STAR_L * STAR_L / (P.r0 * P.r0)))), vz: STAR_L / P.r0, m: P.m, mx: P.r0, mz: 0, rMin: P.r0 };
+}
+// 한 서브스텝. (mx, mz)는 가운데 시점의 위치로, 입자가 느끼는 중력 중심이다.
+function stepStar(s, dt) {
+  let r = Math.hypot(s.x, s.z);
+  const l = s.x * s.vz - s.z * s.vx, vr = (s.x * s.vx + s.z * s.vz) / r, f = 1 - 2 / r;
+  const h = dt * f / Math.sqrt(f * (1 + l * l / (r * r)) + vr * vr);
+  s.mx = s.x + s.vx * h / 2; s.mz = s.z + s.vz * h / 2;
+  r = Math.hypot(s.mx, s.mz);
+  const a = -(1 + 3 * l * l / (r * r)) / (r * r * r) * h;
+  s.vx += a * s.mx; s.vz += a * s.mz;
+  s.x = s.mx + s.vx * h / 2; s.z = s.mz + s.vz * h / 2;
+  s.rMin = Math.min(s.rMin, r);
+  const rt = P.R / Math.cbrt(P.m);
+  if (r < rt) s.m *= Math.exp(-dt * P.kdis * (rt / r - 0.8) * 3);
+  else if (s.m < P.m) s.m *= Math.exp(-dt * P.kdis);
+}
+// 플러머 구 + 등방 속도 (Aarseth 기각법). 입자 하나 = (x,y,z,q, vx,vy,vz,age)
+function plummer(star, n) {
+  const rnd = mulberry(12345), out = new Float32Array(n * 8), e2 = P.eps * P.eps;
+  const dir = l => { const c = 2 * rnd() - 1, a = TAU * rnd(), s = Math.sqrt(1 - c * c); return [l * s * Math.cos(a), l * c, l * s * Math.sin(a)]; };
+  for (let i = 0; i < n; i++) {
+    let r, g, h;
+    do r = P.eps / Math.sqrt(Math.pow(rnd(), -2 / 3) - 1); while (!(r <= P.R * 1.15));
+    const p = dir(r);
+    do { g = rnd(); h = 0.1 * rnd(); } while (h > g * g * Math.pow(1 - g * g, 3.5));
+    const v = dir(Math.sqrt(2 * P.m) * Math.pow(r * r + e2, -0.25) * g);
+    out.set([star.x + p[0], p[1], star.z + p[2], 0, star.vx + v[0], v[1], star.vz + v[2], 1000], i * 8);
+  }
+  return out;
+}
+
+// ─────────────────────────────────────────────────────────── 카메라 (R2)
+// 별 중심 궤도를 미리 적분해 근접점의 시각과 방위를 얻는다. 카메라는 그 무렵 별이 블랙홀 뒤에 오게 선다.
+const peri = (() => {
+  const s = newStar();
+  let best = { T: 0, r: 1e9, a: 0 };
+  for (let k = 0; k < 2400; k++) for (let j = 1; j <= P.sub; j++) {
+    stepStar(s, pace(k * STEP) * STEP / P.sub);
+    const r = Math.hypot(s.x, s.z);
+    if (r < best.r) best = { T: (k + j / P.sub) * STEP, r, a: Math.atan2(s.z, s.x) };
+  }
+  return best;
+})();
+const DEG = Math.PI / 180, EL0 = 8, EL1 = 10.5; // 카메라 높이각: 파열까지 / 원반이 선 뒤
+const AZ0 = peri.a + Math.PI - Math.acos(Math.cos(14 * DEG) / Math.cos(EL0 * DEG));
+// tanH = tan(세로 화각/2). (sx, shift) = 블랙홀이 화면 중심에서 오른쪽·위로 옮겨 앉는 양 (화면 높이의 반이 1)
+const cam = { az: 0, el: 0, tanH: 0, sx: 0, shift: 0, n: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] };
+function cameraAt(T) {
+  const idle = smoother(33, 65, T); // 대기의 떠다님은 연출 아래에서 서서히 스며든다
+  cam.az = AZ0 + 0.10 * smoother(22, 55, T) + idle * (0.075 * Math.sin(0.0431 * T + 0.4) + 0.04 * Math.sin(0.0667 * T + 2.1));
+  cam.el = DEG * (EL0 + (EL1 - EL0) * smoother(30, 52, T) + idle * (1.2 * Math.sin(0.0493 * T + 1.3) + 0.6 * Math.sin(0.0317 * T)));
+  const roll = DEG * (-5 - 4 * smoother(20, 49, T) + idle * Math.sin(0.0379 * T + 0.9));
+  const ce = Math.cos(cam.el), c = Math.cos(roll), s = Math.sin(roll);
+  cam.n = [ce * Math.cos(cam.az), Math.sin(cam.el), ce * Math.sin(cam.az)];
+  const right = norm(cross(cam.n.map(q => -q), [0, 1, 0])), up = cross(cam.n, right);
+  cam.right = right.map((q, i) => c * q + s * up[i]);
+  cam.up = up.map((q, i) => c * q - s * right[i]);
+  // 별 하나로 시작해 물러나고, 찢길 때 그림자가 화면의 절반 가까이 차도록 다가서고, 잔해가 퍼질 때 비켜서고, 끝없이 다가간다
+  // 세로 화면에서는 폭을 기준으로 넓힌다. 별이 옆으로 돌아 나가는 동안은 더 넓게. 문턱은 양 끝값에만 건다: 움직이는 값에 걸면 확대 속도가 꺾인다
+  const wide = Math.max(1, 1.12 / view.aspect), wider = Math.max(1, 1.46 / view.aspect);
+  const narrow = wide + (wider - wide) * smoother(7, 15, T) * (1 - smoother(19, 28, T));
+  cam.tanH = (0.088 + 0.064 * smoother(2.5, 12.5, T) - 0.024 * smoother(14, 27, T) + 0.050 * smoother(32, 46, T) - 0.0395 * smoother(47, 80, T))
+    * (1 + idle * 0.015 * Math.sin(0.0473 * T)) * narrow;
+  // 처음에는 별이 화면 가운데 있고, 시선이 천천히 블랙홀로 옮겨 간다
+  const w = 1 - smoother(3.5, 15, T);
+  cam.sx = 0; cam.shift = 0.08 * smoother(33, 55, T);
+  if (w > 0) { const a = starTan(); cam.sx = w * (0.12 - a.x / cam.tanH); cam.shift -= w * a.y / cam.tanH; }
+}
+// 별 중심의 1차 상: 블랙홀에서 잰 탄젠트 좌표와, 별 크기에 걸리는 렌즈 배율
+function starTan() {
+  const p = [sim.star.x, 0, sim.star.z], r = Math.hypot(...p), c = dot(p, cam.n) / r, ps = Math.acos(clamp(c, -1, 1)), s = Math.max(1e-3, Math.sin(ps));
+  const e = p.map((q, i) => (q / r - c * cam.n[i]) / s), b = core.solveB(r, ps), st = b * Math.sqrt(1 - 2 / P.ro) / P.ro, tt = st / Math.sqrt(1 - st * st);
+  return { x: tt * dot(e, cam.right), y: tt * dot(e, cam.up), mag: b / (r * s) };
+}
+// 화면 점(0..1, 위가 0) → 휜 빛을 따라 원반 평면의 점. 만나지 않으면 null.
+function screenToPlane(mx, my, aspect) {
+  const x = ((2 * mx - 1) * aspect - cam.sx) * cam.tanH, y = (1 - 2 * my - cam.shift) * cam.tanH, q = Math.hypot(x, y);
+  if (q < 1e-9) return null;
+  const e = [0, 1, 2].map(i => (x * cam.right[i] + y * cam.up[i]) / q);
+  const b = P.ro * (q / Math.sqrt(1 + q * q)) / Math.sqrt(1 - 2 / P.ro);
+  if (b > core.BMAX) return null;
+  const s = cam.n[1] < 0 ? -1 : 1, ph = Math.atan2(s * cam.n[1], -s * e[1]); // φ0 ∈ (0, π)
+  const u = core.sampleA(b - core.BC, ph)[0];
+  if (!(u > 1 / 80 && u < 0.5)) return null;
+  const c = Math.cos(ph) / u, d = Math.sin(ph) / u;
+  return [c * cam.n[0] + d * e[0], c * cam.n[2] + d * e[2]];
+}
+
+// ─────────────────────────────────────────────────────────── 커서 = 움직이는 질량 (P5)
+const cursor = {
+  on: false, sx: 0, sy: 0, fresh: true, w: 0,
+  tgt: [0, 0], p1: [0, 0], p: [0, 0], prev: [0, 0], speed: 0, hand: 0, lx: 0, ly: 0, m1: 0, m: 0, trail: [],
+};
+function cursorPlace(sx, sy, fresh) {
+  cursor.sx = sx; cursor.sy = sy; cursor.on = true;
+  if (fresh) cursor.fresh = true;
+}
+// 살아 있는 별은 커서에 버틴다. 별이 풀려 갈수록 커서가 물질을 움켜쥔다.
+// 별을 식으로 그리는 동안 입자 별이 몰래 부서지면, 구가 걷힐 때 별이 갑자기 구름으로 바뀐다. 물리값 아님
+const grip = T => 0.03 + 0.97 * smoother(16, 29, T);
+function cursorStep(dt) {
+  const c = cursor, hit = c.on ? screenToPlane(c.sx, c.sy, view.aspect) : null;
+  let w = 0;
+  if (hit) {
+    const r = Math.hypot(hit[0], hit[1]);
+    w = (1 - smoother(32, 38, r)) * smoother(2.2, 4, r);
+    // 그림자나 화면 밖을 건너 뛴 뒤에는 새로 들어온 것으로 본다: 사이를 잇는 줄이 생기지 않는다
+    if (c.w === 0 && Math.hypot(hit[0] - c.p[0], hit[1] - c.p[1]) > 4) c.fresh = true;
+    // 남은 질량이 스러질 때까지는 옛 자리에 둔다: 힘이 한 프레임에 끊기지 않는다
+    if (c.fresh && Math.max(c.m, c.m1) > 1e-3) { w = 0; }
+    else if (c.fresh) { c.tgt = hit; c.p1 = hit.slice(); c.p = hit.slice(); c.m1 = c.m = 0; c.lx = c.sx; c.ly = c.sy; c.fresh = false; }
+    if (w > 0) c.tgt = hit;
+  }
+  c.w = w;
+  // 손이 화면에서 움직인 만큼만 질량이 생긴다: 카메라가 움직여 가만히 둔 커서 밑의 원반이 흘러가는 것은 세지 않는다
+  c.hand += (c.fresh ? 0 : Math.hypot((c.sx - c.lx) * view.aspect, c.sy - c.ly) / dt - c.hand) * (1 - Math.exp(-dt / 0.12));
+  c.lx = c.sx; c.ly = c.sy;
+  c.prev = c.p.slice();
+  const k = 1 - Math.exp(-dt / 0.065), km = 1 - Math.exp(-dt / 0.10); // 두 단계씩 늦게 따라온다: 무겁다
+  for (let i = 0; i < 2; i++) { c.p1[i] += (c.tgt[i] - c.p1[i]) * k; c.p[i] += (c.p1[i] - c.p[i]) * k; }
+  c.speed = Math.hypot(c.p[0] - c.prev[0], c.p[1] - c.prev[1]) / dt;
+  const goal = P.curM * grip(sim.T) * w * (1 - Math.exp(-((c.speed / P.curV) ** 2))) * (1 - Math.exp(-((c.hand / 0.05) ** 2)));
+  c.m1 += (goal - c.m1) * km; c.m += (c.m1 - c.m) * km;
+  if (c.m < 1e-7 && goal < 1e-7) c.m = 0;
+  if (OPT.debug && c.m > 0.02) c.trail.push([c.p[0], c.p[1], c.m]);
+}
+// 시험용 휘두름: 화면 위의 굽은 획 하나를 1.4초에 긋고 멈춘다
+const STROKE = 1.4;
+function stirAt(s) {
+  const k = smoother(0, STROKE, s), a = 1 - k;
+  const q = (p0, p1, p2) => a * a * p0 + 2 * a * k * p1 + k * k * p2;
+  return [q(0.24, 0.56, 0.74), q(0.52, 0.71, 0.48)];
+}
+
+// ─────────────────────────────────────────────────────────── WebGL2
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+if (!gl) { document.getElementById('quiet').style.display = 'flex'; canvas.style.display = 'none'; window.__frozen = true; return; }
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); setTimeout(() => location.reload(), 300); });
+
+const HEAD = '#version 300 es\nprecision highp float;precision highp int;precision highp sampler2D;\n';
+function program(vs, fs, tf) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, HEAD + src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  if (tf) gl.transformFeedbackVaryings(p, tf, gl.INTERLEAVED_ATTRIBS);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) { const a = gl.getActiveUniform(p, i); u[a.name] = gl.getUniformLocation(p, a.name); }
+  return { p, u };
+}
+function texture(fmt, w, h, data) {
+  const [i, f, t] = fmt, x = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, x);
+  gl.texImage2D(gl.TEXTURE_2D, 0, i, w, h, 0, f, t, data || null);
+  for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.NEAREST);
+  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+  return x;
+}
+function target(fmt, w, h, count) { // 색 버퍼 count장짜리 렌더 타깃. 못 그리면 null
+  const fb = gl.createFramebuffer(), tex = [];
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  for (let i = 0; i < count; i++) { tex.push(texture(fmt, w, h)); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, tex[i], 0); }
+  gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return ok ? { fb, tex, w, h } : null;
+}
+const bind = (unit, tex, loc) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(loc, unit); };
+const F32 = [gl.RGBA32F, gl.RGBA, gl.FLOAT], F16 = [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT];
+const canFloat = !OPT.nofloat && !!gl.getExtension('EXT_color_buffer_float');
+const canHalf = canFloat || !OPT.nofloat && !!gl.getExtension('EXT_color_buffer_half_float');
+// 16비트 가산은 촘촘한 칸에서 작은 입자 무게를 잃는다. 되는 기기에서는 32비트로 모은다.
+const canBlend32 = canFloat && !!gl.getExtension('EXT_float_blend');
+
+// ─────────────────────────────────────────────────────────── 입자 엔진 (P1–P4)
+const GLSL_HASH = `
+uint hash(uint x){x^=x>>16;x*=0x7feb352dU;x^=x>>15;x*=0x846ca68bU;x^=x>>16;return x;}
+uint seed;
+float rnd(){seed=hash(seed+0x9e3779b9U);return (float(seed>>8)+.5)/16777216.;}
+`;
+const GLSL_FREE = `
+uniform vec4 uStar; // 중심 x, z, 질량, 질량/처음 질량
+// 별에 묶이지 않은 정도 0..1
+float looseness(vec3 d){return 1.-min(1.,1.5*uStar.w*exp(-dot(d,d)/${(2 * P.R * P.R).toFixed(4)}));}
+`;
+const sim = (() => {
+  const g = x => { const s = String(x); return /[.e]/.test(s) ? s : s + '.'; }; // GLSL float 상수
+  const cell = 2 * P.ext / P.G;
+  const kS = (80 / 192) ** 2 / (cell * cell); // 프로토타입(192² 격자) 기준 Σ로 바꾸는 배율
+  const progStep = program(`
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aV;
+out vec4 oP; out vec4 oV;
+uniform float uDt,uGrid,uPure,uFlow; uniform uint uStep;
+uniform vec4 uCurA,uCurB; // 이 서브스텝 동안 커서 질량이 지나는 선분. A.w=질량
+uniform sampler2D uG0,uG1;
+${GLSL_HASH}${GLSL_FREE}
+const float R0=${g(P.r0)},L0=${g(STAR_L)};
+void park(){oP=vec4(0.,0.,2.05,0.);oV=vec4(0.,0.,0.,-1.);}
+void respawn(){ // 되돌아오는 파편 흐름
+  float r=R0*(.87+.13*rnd()),a=(rnd()-.5)*.02,l=L0*(1.+.03*(rnd()-.5)),e2=${g(P.E2)}-.006*rnd();
+  float vr=-sqrt(max(0.,e2-(1.-2./r)*(1.+l*l/(r*r)))),c=cos(a),s=sin(a);
+  oP=vec4(r*c,(rnd()+rnd()-1.)*.4,r*s,0.);
+  oV=vec4(vr*c-l/r*s,0.,vr*s+l/r*c,0.);
+}
+// 선분 A→B를 고르게 지나는 완화된 질량이 주는 평균 가속도 (해석적 적분)
+vec3 sweep(vec3 x){
+  vec3 D=uCurB.xyz-uCurA.xyz,c=x-uCurA.xyz;float l=length(D),e2=${g(P.curEps * P.curEps)};
+  if(l<.02){c-=.5*D;float d2=dot(c,c)+e2;return -uCurA.w*c/(d2*sqrt(d2));}
+  D/=l;float a=dot(c,D);vec3 q=c-a*D;float h2=dot(q,q)+e2,x0=-a,x1=l-a,s0=sqrt(x0*x0+h2),s1=sqrt(x1*x1+h2);
+  return -uCurA.w/l*(q*(x1/s1-x0/s0)/h2+D*(1./s1-1./s0));
+}
+void main(){
+  vec3 x=aP.xyz,v=aV.xyz;float q=aP.w,age=aV.w;
+  seed=hash(uint(gl_VertexID)*2U+1U)^hash(uStep*2U);
+  float r=length(x);
+  if(age<0.||!(r>=${g(P.rIn)})||(uPure<.5&&r>${g(P.rOut)})){
+    if(uFlow>.5&&rnd()<${g(P.rv)}*uDt)respawn();else park();
+    return;
+  }
+  // P1. 슈바르츠실트 측지선, drift-kick-drift. dτ = dt·f/E 라서 지평선 근처에서 저절로 멈춘다
+  vec3 Lv=cross(x,v);float L2=dot(Lv,Lv),f=1.-2./r,vr=dot(x,v)/r;
+  float dT=uDt*f/sqrt(f*(1.+L2/(r*r))+vr*vr);
+  x+=v*dT*.5;
+  r=length(x);
+  v-=x/(r*r*r)*(1.+3.*L2/(r*r))*dT;
+  if(uPure<.5){
+    // P2. 별의 중력
+    vec3 d=x-vec3(uStar.x,0.,uStar.y);
+    float d2=dot(d,d)+${g(P.eps * P.eps)},loose=looseness(d);
+    v-=uStar.z*d/(d2*sqrt(d2))*dT;
+    // P5. 커서
+    if(uCurA.w>0.)v+=sweep(x)*dT;
+    // P3. 충돌·점성
+    vec2 c=(x.xz+${g(P.ext)})/${g(cell)}-.5;ivec2 i=ivec2(floor(c));
+    if(uGrid>.5&&loose>0.&&i.x>=0&&i.y>=0&&i.x<${P.G - 1}&&i.y<${P.G - 1}){
+      vec2 w=c-vec2(i);ivec2 o=ivec2(1,0);
+      vec4 m=mix(mix(texelFetch(uG0,i,0),texelFetch(uG0,i+o.xy,0),w.x),mix(texelFetch(uG0,i+o.yx,0),texelFetch(uG0,i+o.xx,0),w.x),w.y);
+      float S=m.x*${g(kS)};
+      if(S>.02){
+        float om=inversesqrt(r)/r,vk=om*r;
+        // 셀 평균 속도로 이완. 잃은 운동에너지는 열이 된다
+        // 수직 성분은 평균의 절반으로: 무작위 킥이 셀 평균에 쌓여 원반이 부푸는 것을 막는다
+        vec3 u=v-m.yzw/m.x*vec3(1.,.5,1.);
+        float k=1.-exp(-${g(P.nu)}*min(1.,S/3.)*loose*dT),kk=2.*k-k*k,y0=v.y;
+        v-=u*k;q=max(0.,q+.5*(dot(u.xz,u.xz)*kk+y0*y0-v.y*v.y));
+        // 수직 지지: 이완이 앗아간 만큼 열에서 되돌려 받는 무작위 킥. 평형 두께 H = σ/Ω
+        float s2=clamp(${g(P.hq)}*q,${g(P.hMin ** 2)}*vk*vk,${g(P.hMax ** 2)}*vk*vk)*kk;
+        v.y+=sqrt(-2.*log(rnd())*s2)*cos(${g(TAU)}*rnd());q=max(0.,q-.5*s2);
+        // 압력. 소리 속도는 c_s 에서 시작해 rcs 밖에서 궤도 속도에 비례해 준다 (H/r 이 고른 원반)
+        vec2 G=mix(mix(texelFetch(uG1,i,0),texelFetch(uG1,i+o.xy,0),w.x),mix(texelFetch(uG1,i+o.yx,0),texelFetch(uG1,i+o.xx,0),w.x),w.y).xy*${g(kS)};
+        v.xz-=${g(P.cs * P.cs)}*min(1.,${g(P.rcs)}/r)*G/(S+.5)*loose*dT;
+        // 충격 감쇠: 반지름 속도만 깎아 각운동량은 그대로
+        k=1.-exp(-${g(P.kr)}*om*loose*min(1.,S)*dT);vr=dot(x,v)/r;
+        q+=.5*vr*vr*(2.*k-k*k);v-=x/r*vr*k;
+        // 자기 회전 감속
+        v*=1.-${g(P.alpha)}*om*loose*dT;
+      }
+    }else if(uGrid<.5&&loose>0.&&r<40.){
+      // 격자를 못 쓰는 기기: 이웃 대신 원 궤도로 이완한다 (각운동량은 그대로)
+      float om=inversesqrt(r)/r,vk=om*r,k=1.-exp(-${g(P.kr * 0.3)}*om*loose*dT),y0=v.y;vr=dot(x,v)/r;
+      q+=.5*vr*vr*(2.*k-k*k);v-=x/r*vr*k;
+      k=1.-exp(-${g(P.nu * 0.5)}*loose*dT);v.y*=1.-k;
+      float s2=clamp(${g(P.hq)}*q,${g(P.hMin ** 2)}*vk*vk,${g(P.hMax ** 2)}*vk*vk)*(2.*k-k*k);
+      v.y+=sqrt(-2.*log(rnd())*s2)*cos(${g(TAU)}*rnd());q=max(0.,q+.5*(y0*y0-v.y*v.y));
+      v*=1.-${g(P.alpha)}*om*loose*dT;
+    }
+    q*=exp(-dT/${g(P.tc)});
+  }
+  x+=v*dT*.5;
+  oP=vec4(x,q);oV=vec4(v,age+uDt);
+}`, 'out vec4 o;void main(){o=vec4(0.);}', ['oP', 'oV']);
+
+  // 격자에 뿌리기. TSC 커널(3×3)은 어디에 떨어져도 가중치 합이 1이다.
+  const progDep = program(`
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aV;
+uniform float uW; flat out vec2 c; flat out vec4 a,b;
+${GLSL_FREE}
+void main(){
+  c=(aP.xz+${g(P.ext)})/${g(cell)};
+  bool dead=aV.w<0.;
+  gl_Position=dead?vec4(2.,2.,2.,1.):vec4(c/${g(P.G)}*2.-1.,0.,1.);gl_PointSize=3.;
+  a=uW*vec4(1.,aV.xyz);
+  b=uW*vec4(aP.w,looseness(aP.xyz-vec3(uStar.x,0.,uStar.y)),aP.y*aP.y,dot(aV.xyz,aV.xyz));
+}`, `
+flat in vec2 c; flat in vec4 a,b; layout(location=0) out vec4 o0; layout(location=1) out vec4 o1;
+void main(){
+  vec2 d=abs(gl_FragCoord.xy-c),e=max(vec2(0.),1.5-d),w=mix(.5*e*e,.75-d*d,lessThan(d,vec2(.5)));
+  o0=a*w.x*w.y;o1=b*w.x*w.y;
+}`);
+  // 격자에서 한 번에 구해 두는 장: (∂xΣ, ∂zΣ, 평균 q, 묶이지 않은 Σ)
+  const progField = program('void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0.,1.);}', `
+uniform sampler2D uG0,uG1; out vec4 o;
+float S(ivec2 p){return any(lessThan(p,ivec2(0)))||any(greaterThanEqual(p,ivec2(${P.G})))?0.:texelFetch(uG0,p,0).x;}
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.xy),e=ivec2(1,0);vec4 m=texelFetch(uG1,p,0);
+  o=vec4(vec2(S(p+e.xy)-S(p-e.xy),S(p+e.yx)-S(p-e.yx))/${g(2 * cell)},m.x/max(S(p),1e-6),m.y);
+}`);
+
+  const grid = (canBlend32 && target(F32, P.G, P.G, 2)) || (canHalf && target(F16, P.G, P.G, 2)) || null;
+  const field = grid && ((canFloat && target(F32, P.G, P.G, 1)) || target(F16, P.G, P.G, 1));
+
+  const N = OPT.n, buf = [], vao = [];
+  const tf = gl.createTransformFeedback(), empty = gl.createVertexArray();
+  const s = {
+    N, active: N, star: newStar(), step: 0, T: 0, t: 0, M: 0, cur: 0, grid: field ? grid : null, field,
+    get buffer() { return buf[s.cur]; }, get vao() { return vao[s.cur]; }, empty,
+  };
+  const init = plummer(s.star, N);
+  for (let i = 0; i < 2; i++) {
+    buf[i] = gl.createBuffer(); vao[i] = gl.createVertexArray();
+    gl.bindVertexArray(vao[i]); gl.bindBuffer(gl.ARRAY_BUFFER, buf[i]);
+    gl.bufferData(gl.ARRAY_BUFFER, init, gl.DYNAMIC_COPY);
+    for (let k = 0; k < 2; k++) { gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k, 4, gl.FLOAT, false, 32, k * 16); }
+  }
+  gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+  const starUniform = u => gl.uniform4f(u.uStar, s.star.mx, s.star.mz, s.star.m, s.star.m / P.m);
+
+  s.deposit = () => {
+    if (!s.grid) return;
+    gl.viewport(0, 0, P.G, P.G);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, grid.fb);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(progDep.p); starUniform(progDep.u); gl.uniform1f(progDep.u.uW, P.W / s.active);
+    gl.bindVertexArray(s.vao); gl.drawArrays(gl.POINTS, 0, s.active);
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, field.fb);
+    gl.useProgram(progField.p); bind(0, grid.tex[0], progField.u.uG0); bind(1, grid.tex[1], progField.u.uG1);
+    gl.bindVertexArray(empty); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  };
+  // 서브스텝 하나. a→b는 커서가 지나는 선분, m은 그 질량, pure면 측지선만
+  s.substep = (dt, { a = [0, 0], b = a, m = 0, pure = false, flow = false } = {}) => {
+    if (!pure) stepStar(s.star, dt);
+    const { p, u } = progStep;
+    gl.useProgram(p); starUniform(u);
+    gl.uniform1f(u.uDt, dt); gl.uniform1ui(u.uStep, s.step++ >>> 0);
+    gl.uniform1f(u.uGrid, s.grid ? 1 : 0); gl.uniform1f(u.uPure, pure ? 1 : 0); gl.uniform1f(u.uFlow, flow ? 1 : 0);
+    gl.uniform4f(u.uCurA, a[0], P.curY, a[1], m); gl.uniform4f(u.uCurB, b[0], P.curY, b[1], 0);
+    // 격자가 없으면 빈 단위로 둔다 (uGrid=0이라 읽지 않는다)
+    bind(0, s.grid ? grid.tex[0] : null, u.uG0); bind(1, s.grid ? field.tex[0] : null, u.uG1);
+    gl.bindVertexArray(s.vao);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, buf[1 - s.cur]);
+    gl.enable(gl.RASTERIZER_DISCARD); gl.beginTransformFeedback(gl.POINTS);
+    gl.drawArrays(gl.POINTS, 0, s.active);
+    gl.endTransformFeedback(); gl.disable(gl.RASTERIZER_DISCARD);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null); gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+    gl.bindVertexArray(null);
+    s.cur = 1 - s.cur; s.M += dt;
+  };
+  // 화면 시간 1/60초
+  s.advance = () => {
+    const dM = pace(s.T) * STEP, dt = dM / P.sub, c = cursor;
+    if (!OPT.free) s.deposit();
+    const at = k => [c.prev[0] + (c.p[0] - c.prev[0]) * k, c.prev[1] + (c.p[1] - c.prev[1]) * k];
+    for (let k = 0; k < P.sub; k++) s.substep(dt, { a: at(k / P.sub), b: at((k + 1) / P.sub), m: c.m, pure: OPT.free, flow: !OPT.free && s.t > P.flowT });
+    s.t += dM / rate(s.t); s.T = ++s.frames * STEP;
+  };
+  s.frames = 0;
+  s.read = () => {
+    const out = new Float32Array(s.active * 8);
+    gl.bindBuffer(gl.ARRAY_BUFFER, s.buffer); gl.getBufferSubData(gl.ARRAY_BUFFER, 0, out); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    return out;
+  };
+  s.write = data => { gl.bindBuffer(gl.ARRAY_BUFFER, s.buffer); gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, Math.min(data.length, N * 8)); gl.bindBuffer(gl.ARRAY_BUFFER, null); };
+  return s;
+})();
+
+// ─────────────────────────────────────────────────────────── 화면
+const EXPO = 1.25;
+// 빛 표를 GPU로. 32F는 거르기 없이 texelFetch로 읽고 손으로 보간한다.
+const lut = {
+  A: texture([gl.RG32F, gl.RG, gl.FLOAT], core.NB, core.NPH, core.A),
+  B: texture([gl.R32F, gl.RED, gl.FLOAT], core.NR, core.NPH, core.B),
+  E: texture([gl.R32F, gl.RED, gl.FLOAT], core.NB, 1, core.Esc),
+};
+const fl = x => { const s = String(x); return /[.e]/.test(s) ? s : s + '.'; };
+const GLSL_RAY = `
+uniform sampler2D uA,uB,uE;
+uniform vec3 uN,uR,uU; uniform vec4 uCam; // 가로 tan, 세로 tan, 오른쪽·위로 옮긴 양 (화면 높이의 반이 1)
+const float BC=${fl(core.BC)},PI=3.14159265,SO=${fl(Math.sqrt(1 - 2 / P.ro))},RO=${fl(P.ro)};
+float cbrt(float x){return pow(max(x,0.),1./3.);}
+float wOf(float d){return d<0.?${fl(core.WC)}*(1.-cbrt(min(1.,-d/BC))):${fl(core.WC)}+${fl(1 - core.WC)}*cbrt(min(1.,d/${fl(core.BMAX - core.BC)}));}
+// (b-b_c, φ) → (u, u')
+vec2 rayU(float d,float ph){
+  vec2 q=vec2(clamp(wOf(d),0.,1.)*${fl(core.NB - 1)},clamp(ph/(3.*PI),0.,1.)*${fl(core.NPH - 1)});
+  ivec2 i=min(ivec2(q),ivec2(${core.NB - 2},${core.NPH - 2})),o=ivec2(1,0);vec2 f=q-vec2(i);
+  return mix(mix(texelFetch(uA,i,0).xy,texelFetch(uA,i+o,0).xy,f.x),mix(texelFetch(uA,i+o.yx,0).xy,texelFetch(uA,i+o.xx,0).xy,f.x),f.y)/max(BC+d,1e-3);
+}
+// (r, φ) → (b-b_c, ∂b/∂r, ∂b/∂φ)
+vec3 rayB(float r,float ph){
+  float s=sqrt(clamp((r-2.)/${fl(core.RMAX - 2)},1e-6,1.));
+  vec2 q=vec2(s*${fl(core.NR - 1)},clamp(ph/(3.*PI),0.,1.)*${fl(core.NPH - 1)});
+  ivec2 i=min(ivec2(q),ivec2(${core.NR - 2},${core.NPH - 2})),o=ivec2(1,0);vec2 f=q-vec2(i);
+  float a=texelFetch(uB,i,0).x,b=texelFetch(uB,i+o,0).x,c=texelFetch(uB,i+o.yx,0).x,d=texelFetch(uB,i+o.xx,0).x;
+  return vec3(mix(mix(a,b,f.x),mix(c,d,f.x),f.y),mix(b-a,d-c,f.y)*${fl((core.NR - 1) / 2 / (core.RMAX - 2))}/s,mix(c-a,d-b,f.x)*${fl((core.NPH - 1) / core.PH)});
+}
+// 물질이 낸 빛이 관측자에게 닿을 때의 진동수 비
+float shift(float r,float E,float vr,float vp,float b,float du){
+  float f=max(1.-2./r,1e-3);return 1./(SO*max(1e-3,E/f-b*du*vr/f+b/r*vp));
+}
+`;
+// 열 q → 겉보기 온도 → 빛. T ∝ q^¼, 밝기 ∝ (gT)^n. 색은 잿불 → 구리 → 상아 세 단계뿐이다.
+const GLSL_EMIT = `
+float heatT(float q){float t=pow(q/.0045+.02,.25);return t/pow(1.+pow(t/1.45,6.),1./6.);}
+vec3 ramp(float T){
+  vec3 c=mix(vec3(.62,.085,.022),vec3(.92,.27,.075),smoothstep(.35,.72,T));
+  c=mix(c,vec3(1.,.55,.26),smoothstep(.66,1.02,T));
+  return mix(c,vec3(1.,.83,.64),smoothstep(.92,1.42,T));
+}
+// 정적: 별빛이 꺼지고 점화하기 전까지 온도를 눌러 깊은 잿불로 가라앉힌다. 그림자에 붙은 가느다란 고리만 덜 누른다. 물리값 아님
+uniform float uHush;
+float hush(float b,float ph){return 1.-uHush*(.44-.22*exp(-max(0.,b-5.2)/.7)*smoothstep(3.3,4.2,ph));}
+vec3 emit(float Tobs){float i=pow(Tobs,4.2);return ramp(Tobs)*i/(1.+i/2.0);} // 가장 뜨거운 곳도 상아색이 남게 어깨를 둔다
+`;
+// 반지름마다 회전 방향으로 조금씩 어긋나게 읽는다: 흐름을 가로지르는 밀도의 벽이 결을 따라 갈기갈기 풀린다.
+// 입자와 가스가 같은 함수를 써서 서로 맞는다. 물리값 아님: 그릴 때의 자리만 바꾼다.
+const GLSL_FRAY = `
+vec2 fray(vec2 p,float r,float side){
+  float l=log(r),n=.6*textureLod(uNoise,vec2(uTime*.006,l*1.1),1.).x+.4*textureLod(uNoise,vec2(.37-uTime*.009,l*3.1),1.).y;
+  float a=side*uVeil*8.5*(n-.5)*smoothstep(6.,13.,r)/r,c=cos(a),s=sin(a);
+  return vec2(c*p.x-s*p.y,s*p.x+c*p.y);
+}
+`;
+const FULL = 'out vec2 uv;void main(){uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(uv*2.-1.,0.,1.);}';
+
+// 입자 하나를 렌즈된 상 둘로 옮긴다 (R3). 무거운 계산을 상마다 한 번만 하도록 결과를 버퍼에 받아 둔다.
+const progImage = program(`
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aV;
+out vec4 oA,oB; out vec2 oC; // (위치, 노출 동안의 이동 [px]) (방출색, 광학 두께) (굵기, 원반 뒤인가)
+uniform vec2 uRes; uniform float uShut,uWeight,uGlow,uFine,uGrid,uWide,uFar,uTide,uCalm,uPeel,uTime,uVeil,uFlare,uPress,uLod,uSeen,uSkin; uniform sampler2D uDust,uG0,uNoise;
+${GLSL_RAY}${GLSL_EMIT}${GLSL_FREE}${GLSL_HASH}${GLSL_FRAY}
+void main(){
+  oA=vec4(-1e4,-1e4,0.,0.);oB=vec4(0.);oC=vec2(1.,0.);
+  vec3 x=aP.xyz,v=aV.xyz;float r=length(x);
+  if(aV.w<0.||r<2.1||r>62.)return;
+  if(uVeil>0.){x.xz=fray(x.xz,r,1.);v.xz=fray(v.xz,r,1.);}
+  vec3 h=x/r;float c=dot(h,uN);vec3 e=h-c*uN;float s=max(length(e),1e-4);e/=s;
+  float ps=atan(s,c),sg=1.,ph=ps;
+  if(gl_InstanceID==1){sg=-1.;ph=2.*PI-ps;}
+  vec3 B=rayB(r,ph);float b=max(1e-3,BC+B.x),f=1.-2./r;
+  float mu=min(12.,b/(r*s)*sqrt(B.y*B.y*f+B.z*B.z/(r*r)));
+  if(mu<.012)return;
+  // 편이
+  vec3 L=cross(x,v);float vr=dot(v,h),E=sqrt(f*(1.+dot(L,L)/(r*r))+vr*vr);
+  vec3 e0=e;e*=sg;
+  float du=rayU(B.x,ph).y,g=shift(r,E,vr,dot(v,-sin(ph)*uN+cos(ph)*e),b,du);
+  // 화면 위치와 노출 동안의 이동
+  float K=uRes.y*.5/uCam.y,st=b*SO/RO,tt=st/sqrt(max(1e-3,1.-st*st)),dT=uShut*f/E;
+  vec2 dir=vec2(dot(e,uR),dot(e,uU));
+  vec3 w=cross(uN,e0);
+  // 3차원 이동 k가 화면에서 (지름 방향, 둘레 방향)으로 얼마인가
+#define ONSCREEN(k) (SO/RO*K*vec2(B.y*dot(k,h)+B.z*sg*dot(k,-sin(ps)*uN+cos(ps)*e0)/r,sg*b*dot(k,w)/(r*s)))
+  vec2 side=vec2(dot(w,uR),dot(w,uU)),mq=ONSCREEN(v)*dT;
+  vec2 p=uRes*.5+uCam.zw*uRes.y*.5+tt*K*dir;
+  if(any(lessThan(p,vec2(-40.)))||any(greaterThan(p,uRes+40.)))return;
+  // 밝기. 별은 겉면이 보이는 불투명한 공: 가장자리로 갈수록 어둡다
+  vec3 d=x-vec3(uStar.x,0.,uStar.y);
+  float loose=looseness(d);d*=${fl(STAR_K)};
+  vec3 ray=normalize(-du/max(1e-4,rayU(B.x,ph).x)*h+(-sin(ph)*uN+cos(ph)*e)); // 광선이 별을 지나는 방향
+  vec3 dp=d-ray*dot(d,ray);
+  float lim=sqrt(max(0.,1.-dot(dp,dp)/${fl(3.45 * 3.45)}));
+  seed=hash(uint(gl_VertexID)+77U);float jit=mix(rnd(),.55,uCalm);
+  // 별 겉면: 큰 결과 작은 결의 쌀알 무늬가 두 위상으로 갈아들며 천천히 끓는다
+  vec2 sp=vec2(dot(dp,uR),dot(dp,uU))/(.55+.45*lim);
+  float gran=0.;
+  for(int i=0;i<2;i++){
+    float c=uTime*.42+float(i)*.5,k=floor(c),w=sin(PI*(c-k));vec2 of=vec2(k*.37+float(i)*.21,k*.61);
+    gran+=w*w*(.42*textureLod(uNoise,mat2(.94,-.34,.34,.94)*sp*.16+of,1.).x+.58*textureLod(uNoise,mat2(.80,.60,-.60,.80)*sp*.105+of.yx,0.).w);
+  }
+  gran=smoothstep(.12,.88,gran);
+  // 블랙홀 뒤에서 고리로 휘어 보이는 물질: 고리를 따라 흐르는 결 (그림을 위한 무늬, 물리값 아님)
+  float zone=uTide*uPeel*smoothstep(1.9,2.6,ps)*(1.-smoothstep(7.8,9.6,b)),aa=atan(dir.y,dir.x)/(2.*PI);
+  float ribs=.5*textureLod(uNoise,vec2(aa-uTime*.05,b*.21+aa),0.).x+.5*textureLod(uNoise,vec2(aa*2.+uTime*.07,b*.55-aa*2.),0.).y;
+  ribs=mix(1.,.30+1.25*smoothstep(.25,.75,ribs),zone);
+  // 이웃이 성길수록 넓고 옅고 둥근 획이 된다: 윤곽에 털이 서지 않고 연기처럼 풀린다
+  float wide=1.,crowd=1.,thin=0.,h1=rnd();
+  if(uGrid>.5){
+    vec2 q=clamp((x.xz/${fl(2 * P.ext)}+.5)*${fl(P.G)}-.5,vec2(0.),vec2(${fl(P.G - 1.001)})),qf=fract(q);ivec2 qi=ivec2(q),qe=ivec2(1,0);
+    float S=mix(mix(texelFetch(uG0,qi,0).x,texelFetch(uG0,qi+qe,0).x,qf.x),mix(texelFetch(uG0,qi+qe.yx,0).x,texelFetch(uG0,qi+qe.xx,0).x,qf.x),qf.y);
+    // 격자는 위에서 내려다본 기둥 밀도라, 원반 면에서 떠 있는 성긴 입자도 빽빽하다고 읽힌다: 높이만큼 덜어 낸다
+    float hz=x.y/(.045*r),Sz=S*exp(-.5*hz*hz);
+    thin=clamp(sqrt(uWide/max(Sz,.1)),1.,7.); // SPH의 가변 커널처럼 이웃 수의 -1/2제곱으로 넓어진다
+    wide=mix(1.7+.9*(1.-lim),thin,loose);thin=smoothstep(1.15,2.6,thin);
+    crowd=mix(max(.5*uTide*mix(gran*gran,ribs*ribs*.7,zone),smoothstep(0.,.18+.55*gran,lim)),smoothstep(.02,.4,S/uWide),loose);
+  }
+  float far=length(d),halo=1.-smoothstep(0.,.3,loose)*max((1.-uTide)*smoothstep(2.8,3.4,far),smoothstep(uFar*mix(1.,.38,uPeel),uFar*1.7,far));
+  // 찢긴 꼬리는 별에서 멀수록 가늘어지며 스러진다 (그림만, 물리값 아님)
+  float hy=x.y*${fl(STAR_K)}/mix(2.2,.32,smoothstep(3.,13.,far));halo*=mix(1.,exp(-.5*hy*hy),uTide*uPeel*loose);halo*=mix(1.,mix(uSkin,smoothstep(.02,.45,uSkin),smoothstep(.9,1.25,length(dp)/${fl(3.3)})),loose); // 구를 그리는 동안 풀려난 물질은 둘레에서부터 배어 나온다
+  // 드문 밝은 획이 찢기는 물질의 결을 드러낸다
+  float strand=zone*step(.965,h1)*(1.-smoothstep(0.,.3,loose));
+  // 묶인 별은 고리를 따라, 풀려난 물질은 조석으로 늘어나는 쪽(별에서 뻗는 쪽)을 따라 눕는다
+  mq=mix(mq*mix(vec2(.2),vec2(.35,2.)*(1.+2.*strand),uTide),mix(mq,ONSCREEN(d)*.12,uPeel*uTide*(1.-thin)),loose);
+  vec2 mv=mq.x*dir+mq.y*side;mv*=min(1.,uRes.y*mix(.05,.10,uPeel)/max(length(mv),1e-3));
+  float width=max(.62,.040*K/RO)*sqrt(clamp(mu,1.,5.))*uFine*wide;
+  // 성긴 곳의 획: 찢기는 동안은 둥글게(길이가 폭의 3배 안), 원반이 선 뒤에는 결을 따라 길게 뉘어 알갱이로 보이지 않게 한다 (굽은 고리에서 삐져나오지 않을 만큼만)
+  float ml=max(length(mv),1e-3);
+  mv*=mix(1.,mix(min(1.,3.*width/ml),clamp(min(9.*width,.08*tt*K)/ml,1.,14.),uVeil),max(thin,uVeil*smoothstep(12.,24.,r))*loose);
+  float ls=max(lim,.52*uTide); // 찢기는 동안에는 겉면과 꼬리의 밝기가 이어진다
+  float heat=clamp(ls+.50*(gran-.5)+1.1*(g-1.),0.,1.3);
+  vec3 skin=mix(vec3(.74,.19,.045),vec3(1.,.50,.19),smoothstep(0.,.55,heat));
+  skin=mix(skin,vec3(1.,.82,.60),smoothstep(.40,1.,heat))*mix(.15,1.02,pow(ls,1.3))*(.52+.86*gran)*clamp(g*g,.35,1.9);
+  float hs=hush(b,ph),T=max(heatT(aP.w),uGlow*(.72+.5*jit))*g*hs;if(gl_InstanceID==1)T*=mix(1.,.89,uVeil);
+  float fade=smoothstep(0.,160.,aV.w)*(1.-smoothstep(25.,39.,r)*loose);
+  float tau=uWeight*mu*fade*mix(1.,.55+.9*jit*jit,loose)*mix(.42,.62,loose)*crowd*halo*K*K/(RO*RO)*(gl_InstanceID==0?mix(uSkin,1.,loose):1.);
+  tau*=1.-.94*loose*uVeil*smoothstep(19.,29.,r); // 원반 밖의 성긴 줄기는 카메라 앞에서 비늘처럼 토막 나 보인다: 원반이 선 뒤에는 지운다. 물리값 아님
+  tau*=1.-.92*thin*loose*uVeil*max(1.-smoothstep(3.6,6.8,r),1.-smoothstep(4.8,5.8,b)); // 떨어지기 직전이거나 그림자 앞에 뜬 성긴 물질: 넓은 획 몇 개가 그림자를 연기로 가리지 않게 한다. 물리값 아님
+  oA=vec4(p,mv);
+  // 획 LOD: 넓은 획은 확률 pk로만 그리고 남은 획을 그만큼 짙게 해 기댓값을 지킨다. 덧칠은 화면 넓이의 35배 안에서 멈춘다.
+  // 입자마다 고정된 수와 비교하고 문턱을 넓혀 두어, pk가 변해도 획이 깜빡이지 않고 서서히 나타나고 사라진다
+  float rim=max(thin*loose,smoothstep(.25,.75,1.-lim)*(1.-loose)); // 겹침이 적은 가장자리는 더 많이, 이미 불투명한 속은 덜 남긴다
+  float arc=uTide*uPeel*smoothstep(1.5,2.1,ps); // 블랙홀을 두른 고리
+  // 직전 프레임의 불투명도 a를 읽어 1/a²로 솎는다: 꽉 찬 속은 싸지고 옅은 테두리는 그대로 남는다
+  float dens=1.;
+  if(uSeen>0.){
+    vec2 mn=normalize(mv+vec2(1e-4,0.)),e1=mn*(.5*length(mv)+width),e2=vec2(-mn.y,mn.x)*1.7*width;
+#define DUST(q) textureLod(uDust,(p-.5*mv+q)/uRes,0.).a // 획은 p에서 끝난다: 가운데는 p-mv/2
+    dens=max(.2,min(DUST(vec2(0.)),min(min(DUST(e1),DUST(-e1)),min(DUST(e2),DUST(-e2)))));
+  }
+  float lod=uLod/((length(mv)+5.2*width)*5.2*width),pk=mix(.45*lod*(1.+5.*strand),sqrt(2.5*lod),rim);
+  if(uSeen>0.)pk=min(mix(2.6*lod,.40,arc),uSeen*max(max(mix(.11,.024,arc),.2*lod),mix(8.,1.2,arc)/(dens*dens))); // 직전 프레임이 없으면(첫 장면, 크기 변경) 넓이만 보고 솎는다
+  pk*=1.+2.4*uVeil*smoothstep(4.9,5.4,b)*(1.-smoothstep(6.2,7.2,b))*smoothstep(1.6,2.,ps); // 그림자에 바짝 붙은 고리는 몇 획만 남으면 토막이 보인다: 더 많이 남긴다
+  float hk=(float(hash(uint(gl_VertexID)*2U+uint(gl_InstanceID)+9157U)>>8)+.5)/16777216.;
+  float ka=.7*pk,kw=.6*pk,ku=clamp((1.-ka)/kw,0.,1.);
+  if(hk>=ka+kw){oA=vec4(-1e4,-1e4,0.,0.);return;}
+  tau*=(1.-smoothstep(ka,ka+kw,hk))/(min(ka,1.)+kw*(ku-ku*ku*ku+.5*ku*ku*ku*ku)); // 나누는 값 = 0..1에 대한 가중치의 적분
+  skin=mix(skin,emit(min(1.25,1.02*g)),.45*uTide*(1.-.6*gran));
+  vec3 lit=mix(skin*hs*hs*hs,emit(T)*(.55+.9*jit*jit),loose)*mix(1.,.62+11.*strand,zone*(1.-loose))*ribs;
+  // 찢기는 순간의 밝기를 최대 1.9배로 올린다. 같은 때의 2차 상은 눌러서 고리를 따라 농담이 보이게 한다. 물리값 아님
+  if(gl_InstanceID==0)lit*=1.+.9*uFlare;
+  else{float w=smoothstep(.25,.75,textureLod(uNoise,vec2(aa*3.+uTime*.03,b*.35),0.).x);lit=mix(lit,lit/(1.+1.3*max(lit.r,lit.g))*(.30+.75*w),uPress);}
+  if(gl_InstanceID==1)lit*=mix(vec3(1.),vec3(.80,.50,.30),max(uPress,1.-uTide)); // 온전한 별의 작은 두 번째 상은 구릿빛으로 물러나 있다. 물리값 아님
+  if(gl_InstanceID==1)lit=mix(lit,lit/(1.+1.1*max(lit.r,lit.g)),1.-uCalm); // 앞 원반 틈의 2차 상이 원반보다 튀지 않게 누른다. 물리값 아님
+  oB=vec4(lit,tau);
+  // 이 상보다 앞에 원반이 한 번이라도 지나가는가
+  float sn=uN.y<0.?-1.:1.,p0=atan(sn*uN.y,-sn*e.y);
+  oC=vec2(width,smoothstep(.12,.5,ph-p0));
+}`, 'out vec4 o;void main(){o=vec4(0.);}', ['oA', 'oB', 'oC']);
+
+// 입자 획: 노출 동안 움직인 길이만큼의 부드러운 결. 양끝으로 스러져 토막으로 보이지 않는다
+const progStroke = program(`
+layout(location=0) in vec4 aA; layout(location=1) in vec4 aB; layout(location=2) in vec2 aC;
+uniform vec2 uRes; uniform float uK; flat out vec4 col; flat out vec3 geo; out vec2 st; flat out float back;
+void main(){
+  vec2 c=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;
+  float l=length(aA.zw),s=aC.x;vec2 t=l>1e-3?aA.zw/l:vec2(1.,0.),n=vec2(-t.y,t.x);
+  float e=s*2.6;st=vec2(c.x*(l*.5+e),c.y*e);
+  vec2 p=aA.xy-aA.zw*.5+t*st.x+n*st.y;
+  gl_Position=vec4(aB.w>0.?p/uRes*2.-1.:vec2(-3.),0.,1.);
+  float a=aB.w*uK/(2.5066*s*l+6.2832*s*s)*mix(1.17,1.5,l/(l+4.*s)); // 끝 배율: 아래에서 양끝을 가늘게 깎은 만큼 되돌린다
+  col=vec4(aB.rgb,a);geo=vec3(l*.5,1./(2.*s*s),1./(l*.5+e));back=aC.y;
+}`, `
+flat in vec4 col; flat in vec3 geo; in vec2 st; flat in float back; out vec4 o;
+uniform sampler2D uGas; uniform vec2 uRes; uniform float uDirect;
+void main(){
+  vec2 d=vec2(max(0.,abs(st.x)-geo.x),st.y);float k=st.x*geo.z,a=col.a*exp(-dot(d,d)*geo.y)*max(0.,1.-k*k);
+  if(uDirect>.5){a=1.-exp(-a);vec3 c=col.rgb*1.6;o=vec4(pow(c/(1.+c),vec3(1./2.2))*a,a);return;}
+  a*=mix(1.,texelFetch(uGas,ivec2(gl_FragCoord.xy),0).a,back);
+  o=vec4(col.rgb*a,a);
+}`);
+
+// 그림용 격자: 흐름을 따라 짧게 문질러 입자 수의 얼룩을 결로 바꾼다. (Σ, 평균 q, 평균 v.xz)
+const GP = P.G;
+const progFlow = program(FULL, `
+uniform sampler2D uG0,uG1; out vec4 o; in vec2 uv;
+void get(vec2 p,out vec4 a,out vec4 b){
+  vec2 q=clamp(p-.5,vec2(0.),vec2(${fl(GP - 1.001)}));ivec2 i=ivec2(q),e=ivec2(1,0);vec2 f=q-vec2(i);
+  a=mix(mix(texelFetch(uG0,i,0),texelFetch(uG0,i+e,0),f.x),mix(texelFetch(uG0,i+e.yx,0),texelFetch(uG0,i+e.xx,0),f.x),f.y);
+  b=mix(mix(texelFetch(uG1,i,0),texelFetch(uG1,i+e,0),f.x),mix(texelFetch(uG1,i+e.yx,0),texelFetch(uG1,i+e.xx,0),f.x),f.y);
+}
+void main(){
+  vec4 a,b,A,B;vec2 p0=gl_FragCoord.xy;get(p0,A,B);vec4 sa=A,sb=B;
+  for(int k=0;k<2;k++){
+    vec2 p=p0;a=A;float sg=k==0?1.:-1.;
+    for(int i=1;i<=6;i++){
+      vec2 v=a.yw;float l=length(v);if(l<1e-6)break;
+      p+=sg*v/l*1.1;get(p,a,b);float w=exp(-float(i*i)/14.);sa+=a*w;sb+=b*w;
+    }
+  }
+  float n=1./5.98;sa*=n;sb*=n;float m=max(sa.x,1e-5);
+  o=vec4(sb.y*${fl((80 / 192) ** 2 / (2 * P.ext / P.G) ** 2)},sb.x/m,sa.yw/m);
+}`);
+
+// 배경 + 가스층 (R4, R5). 광선 표 덕에 광선 행진 없이 원반과 만나는 점 셋을 바로 안다.
+const progGas = program(FULL, `
+in vec2 uv; out vec4 o;
+uniform sampler2D uD,uNoise; uniform vec2 uRes; uniform float uGas,uM,uDirect,uGlow,uVeil,uCor,uTime,uBoil,uSky; uniform vec4 uSun; uniform vec3 uStarAt; // 별의 화면 위치, 반지름 [px], 구를 그리는 정도. 별의 자리 (x, z)와 편이 g
+${GLSL_RAY}${GLSL_EMIT}${GLSL_HASH}${GLSL_FRAY}
+vec4 field(vec2 p){ // B-스플라인으로 읽어 격자 자국을 없앤다
+  vec2 q=(p/${fl(2 * P.ext)}+.5)*${fl(GP)}-.5,i=floor(q),f=q-i;
+  vec2 f2=f*f,f3=f2*f,w0=(1.-3.*f+3.*f2-f3)/6.,w1=(4.-6.*f2+3.*f3)/6.,w3=f3/6.,w2=1.-w0-w1-w3;
+  vec2 g0=w0+w1,g1=w2+w3,h0=(i-.5+w1/g0)/${fl(GP)},h1=(i+1.5+w3/g1)/${fl(GP)};
+  return (textureLod(uD,h0,0.)*g0.x+textureLod(uD,vec2(h1.x,h0.y),0.)*g1.x)*g0.y+(textureLod(uD,vec2(h0.x,h1.y),0.)*g0.x+textureLod(uD,h1,0.)*g1.x)*g1.y;
+}
+// 회전에 실려 가며 전단으로 길게 늘어나는 결. 두 위상을 섞어 되감는 순간이 보이지 않는다.
+float strands(vec2 p,float r,float px){
+  float a=atan(p.y,p.x),om=1./(r*sqrt(r)+10.),T=110.,v=0.,lr=log(r); // 안쪽은 전단을 눅여 레코드 홈 대신 나선이 되게 한다
+  for(int i=0;i<2;i++){
+    float c=uM/T+float(i)*.5,k=floor(c),t=c-k,age=14.+T*t,w=sin(PI*t);w*=w;
+    seed=hash(uint(int(k)*2+i)+911U);vec2 of=vec2(rnd(),rnd());
+    vec2 q=vec2((a-om*age)*${fl(3 / TAU)},lr*1.35)+of;
+    float shear=1.5*om*om*r*sqrt(r)*age,fr=px/r*512.*(1.35+shear*${fl(3 / TAU)});
+    vec4 n=textureLod(uNoise,q,max(0.,log2(fr)));
+    vec4 n2=textureLod(uNoise,q*vec2(2.,2.7)+of.yx,max(0.,log2(fr*2.7)));
+    // 넓은 띠가 바탕이고, 가는 선은 군데군데에서만 살아난다
+    float band=textureLod(uNoise,q*vec2(.3333333,.45)+of,max(0.,log2(fr*.45))).z,fine=smoothstep(.42,.72,band);
+    v+=w*(.5+(band-.5)*.45+(n.x*.62+n2.y*.38-.5)*mix(.35,.95,fine));
+  }
+  return v;
+}
+float star(vec3 d,float foot,float cells,float dens,uint salt){ // foot=한 화소가 덮는 하늘. 렌즈로 가늘게 눌린 별이 점선으로 깨지지 않게 한다
+  // 드문드문한 별. 정수 해시, 정육면체 칸
+  vec3 a=abs(d);float m=max(a.x,max(a.y,a.z));int fc=a.x==m?(d.x>0.?0:1):a.y==m?(d.y>0.?2:3):(d.z>0.?4:5);
+  vec2 q=(fc<2?d.yz:fc<4?d.xz:d.xy)/m;float acc=0.;
+  vec2 c=(q*.5+.5)*cells;ivec2 i=ivec2(floor(c));
+  seed=hash(uint(i.x)+uint(i.y)*4096U+uint(fc)*16777216U+salt);
+  float h=rnd();if(h>dens)return 0.;
+  vec2 o=vec2(rnd(),rnd())*.7+.15;float mag=pow(rnd(),7.);
+  vec2 e=(c-vec2(i)-o)/cells*2.;float px=uCam.y*2./uRes.y,s=max(px*.8,.00028),k=max(1.,foot/(px*1.2));s*=k;
+  return (.05+1.6*mag)/(k*k*k)*exp(-dot(e,e)/(2.*s*s));
+}
+// 방향으로 겹쳐 읽는 잡음: 텍스처 세 장이라 이음새가 없다. t=면마다의 무게
+vec4 dust(vec3 d,vec3 t,float k,float o,float lo){
+  lo+=log2(k);vec4 q=vec4(0.);if(t.x>0.)q+=textureLod(uNoise,d.yz*k+o,lo)*t.x;if(t.y>0.)q+=textureLod(uNoise,d.xz*k+o*1.7,lo)*t.y;if(t.z>0.)q+=textureLod(uNoise,d.xy*k+o*2.3,lo)*t.z;return q;
+}
+// 묶여 있는 별은 입자 대신 구를 식으로 그린다: 표면이 또렷하고 윤곽에 톱니가 없다. 조석이 시작될 때 입자가 그 위를 덮어 이어받는다.
+// 세포 무늬: 가까운 두 씨앗까지의 거리 차 (0 = 쌀알 사이의 어두운 골)와 쌀알마다의 밝기. 씨앗이 제자리를 맴돌아 무늬가 끓는다
+vec2 cells(vec3 p,float w){
+  vec3 i=floor(p),f=p-i;float a=9.,c=9.,id=0.;
+  for(int z=-1;z<2;z++)for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){
+    vec3 o=vec3(x,y,z);uvec3 k=uvec3(ivec3(i+o)+512);seed=hash(k.x+k.y*1024U+k.z*1048576U);
+    vec3 h=vec3(rnd(),rnd(),rnd()),v=o+.5+.36*sin(w*(.6+.8*h.zxy)+6.2832*h)-f;float q=dot(v,v);
+    if(q<a){c=a;a=q;id=rnd();}else c=min(c,q);
+  }
+  return vec2(sqrt(c)-sqrt(a),id);
+}
+vec3 sun(vec3 col,vec3 e,float b,float d,bool cap){
+  float far=length(uv*uRes-uSun.xy)/uSun.z;if(far>5.)return col;
+  // 휜 광선에서 별 중심에 가장 가까운 점. 별 근처에서는 광선이 거의 곧으므로 접선으로 두어 번 다가가면 된다
+  vec3 S=vec3(uStarAt.x,0.,uStarAt.y),X=vec3(0.),t=vec3(0.);float ph=atan(b,dot(S,uN));
+  for(int i=0;i<4;i++){
+    vec2 u=rayU(d,ph);if(u.x<=.002||u.x>=.49)return col;
+    vec3 h=cos(ph)*uN+sin(ph)*e;t=normalize(-u.y/u.x*h-sin(ph)*uN+cos(ph)*e);
+    X=h/u.x;X+=t*dot(S-X,t);ph=atan(dot(X,e),dot(X,uN));
+  }
+  const float R=${fl(P.R * 1.1)};
+  vec3 c=(X-S)/R;float l=length(c),px=1./uSun.z; // px=화소 하나가 별 반지름의 얼마인가
+  float a=uBoil*.02;mat2 spin=mat2(cos(a),-sin(a),sin(a),cos(a));
+  // 겉면 바로 위: 얇은 불꽃 기운과 바짝 붙은 빛. 방향마다 높이가 달라 고른 테가 되지 않는다. 물리값 아님
+  vec3 o=c/max(l,1e-4);o.xz=spin*o.xz;vec3 w=pow(abs(o),vec3(4.));w/=max(w.x+w.y+w.z,1e-6);
+  float hi=max(0.,l-1.),lo=max(0.,log2(px*512.));
+  float tall=dust(o,w,.7,.2,4.).x,fire=dust(o+vec3(0.,uBoil*.004,0.),w,3.+2.*hi,.6,max(lo,1.)).y,hair=dust(o+1.6*hi,w,8.,.1-uBoil*.006,lo).z;
+  float lick=smoothstep(.30,.80,tall)*smoothstep(.30,.80,fire);
+  vec3 glow=vec3(.95,.24,.055)*exp(-hi/(.010+.034*lick))*(.12+.88*lick)*(.62+.46*hair);
+  glow+=vec3(.95,.38,.12)*.16*exp(-hi/(.05+.06*tall))*(.45+.7*tall);
+  float open=cap?0.:smoothstep(0.,1.2,d); // 넓은 빛은 그림자 위로 번지지 않는다: 그림자 안은 검게 남는다
+  glow+=open*vec3(.80,.32,.10)*.050*exp(-hi/(.30+.25*tall))*(1.-smoothstep(2.5,5.,far));
+  col+=glow*uSun.w*uCor;
+  float in1=1.-smoothstep(1.-px,1.+px,l);
+  if(in1>0.){
+    float mu=sqrt(max(0.,1.-l*l));vec3 n=c-t*mu;n/=max(length(n),1e-4);n.xz=spin*n.xz;
+    vec3 m=pow(abs(n),vec3(4.));m/=m.x+m.y+m.z;
+    float soft=px/max(mu,.12); // 화소보다 촘촘해지는 가장자리에서는 무늬가 평균으로 돌아간다
+    vec3 wp=n+.05*vec3(dust(n,m,1.3,.1,2.).x,dust(n,m,1.3,.5,2.).y,dust(n,m,1.3,.8,2.).z);
+    vec2 g1=cells(wp*7.5,uBoil*.35),g2=cells(wp*19.+3.,uBoil*.60);
+    float k1=1./(1.+pow(soft*7.5*2.,2.)),k2=1./(1.+pow(soft*19.*2.,2.));
+    float big=smoothstep(-.10,.62,g1.x)*(.62+.76*g1.y)-.52,fine=smoothstep(-.10,.60,g2.x)*(.62+.76*g2.y)-.52;
+    float belt=dust(n,m,.8,.3,2.).x-.5;
+    float H=.17+.86*pow(mu,.85)+(.34*big*k1+.30*fine*k2+.30*belt)*(.45+.55*mu)+.8*(uStarAt.z-1.); // 겉보기 열: 가장자리는 얕은 층이라 어둡고 붉다
+    H=.5*(H+.30+sqrt((H-.30)*(H-.30)+.02)); // 윤곽이 검은 테로 떨어지지 않게 바닥을 둔다
+    vec3 k=mix(vec3(.42,.060,.014),vec3(.96,.32,.085),smoothstep(.05,.55,H));
+    k=mix(k,vec3(1.,.66,.36),smoothstep(.45,.85,H));k=mix(k,vec3(1.,.86,.66),smoothstep(.75,1.25,H));
+    k*=(.14+.84*pow(clamp(H,0.,1.5),1.25))*clamp(uStarAt.z*uStarAt.z,.35,1.9);
+    col=mix(col,k,in1*uSun.w);
+  }
+  return col;
+}
+void main(){
+  vec2 z=(uv*2.-1.)*uCam.xy-uCam.zw*uCam.y;float tl=max(length(z),1e-6);
+  vec3 e=(z.x*uR+z.y*uU)/tl;
+  float b=RO/SO*tl/sqrt(1.+tl*tl),d=b-BC,px=RO*uCam.y*2./uRes.y;
+  float sn=uN.y<0.?-1.:1.,p0=atan(sn*uN.y,-sn*e.y);
+  vec3 col=vec3(0.);float tr=1.,first=1.,veil=1.;bool cap=b<BC;
+  if(uGas>0.&&b<${fl(core.BMAX)})for(int k=0;k<3;k++){
+    float ph=p0+float(k)*PI;vec2 u=rayU(d,ph);
+    if(u.x<=0.||u.x>=.495)break;
+    float r=1./u.x;
+    if(r<37.){
+      vec3 eh=cos(ph)*uN+sin(ph)*e,ep=-sin(ph)*uN+cos(ph)*e;vec2 p=eh.xz*r;
+      vec4 D=field(fray(p,r,-1.));D.zw=fray(D.zw,r,1.);D.x*=uGas*D.x/(D.x+.5)*mix(smoothstep(3.,7.5,length(p-uStarAt.xy)),1.,uVeil); // 별 본체는 입자가 그린다: 격자 가스가 그 둘레에 톱니로 비치지 않게 비운다. 물리값 아님
+      if(D.x>.003){
+        vec3 v=vec3(D.z,0.,D.w);float vr=dot(v,eh),vp=dot(v,ep),f=1.-2./r,l=p.x*D.w-p.y*D.z;
+        float E=sqrt(max(1e-3,f*(1.+l*l/(r*r))+vr*vr)),g=shift(r,E,vr,vp,b,u.y);
+        float inc=max(.10,abs(ep.y)/sqrt(1.+u.y*u.y/(u.x*u.x)));
+        float n=strands(p,r,px/max(inc,.16)),str=smoothstep(.26,.74,n);
+        float edge=1.-smoothstep(mix(20.,17.,uVeil),mix(32.5,27.,uVeil),r); // 원반이 선 뒤에는 바깥 끝을 당겨 스러지게 한다. 물리값 아님
+        float S=D.x*edge*mix(.06,2.1,str*str);
+        float thinRing=1.;if(k>0){float r2=1./max(1e-3,rayU(d+px,ph).x),r1=1./max(1e-3,rayU(d-px,ph).x),z=max(abs(r2-r),abs(r-r1))/1.6;thinRing=1./(1.+z*z);} // 화소보다 가는 고리는 점선이 되기 전에 옅어진다
+        float al=(1.-exp(-S*.30/(.35+inc)))*thinRing;
+        float T=max(heatT(D.y),uGlow*.62)*mix(.86,1.12,str)*g*hush(b,ph);
+        vec3 c=emit(k>0?T*mix(1.,.89,uVeil):T)*(.50+.80*str);if(k>0)c/=1.+1.6*max(c.r,c.g); // 뒤에서 돌아온 상은 앞 원반보다 튀지 않게 식히고 누른다. 물리값 아님
+        col+=tr*veil*al*c;tr*=(1.-al*.9)*exp(-D.x*edge*.26/(.35+inc));
+      }
+    }
+    if(k==0){ // 성긴 틈에도 매끈한 바탕 두께가 있어 뒤의 상이 조각나 튀지 않는다. 뒤의 상만 가리고 하늘은 남긴다. 물리값 아님
+      veil=exp(-3.*uVeil*smoothstep(4.5,8.,r)*(1.-smoothstep(15.,21.,r)));first=tr*veil;
+    }
+  }
+  if(!cap&&tr>.01){
+    float w=clamp(wOf(d),0.,1.)*${fl(core.NB - 1)};int i=min(int(w),${core.NB - 2});
+    float a=texelFetch(uE,ivec2(i,0),0).x,c=texelFetch(uE,ivec2(i+1,0),0).x,q=a<0.?c:mix(a,c,w-float(i));
+    vec3 dir=cos(q)*uN+sin(q)*e;
+    float sw=max(.004,(w/${fl(core.NB - 1)}-${fl(core.WC)})/${fl(1 - core.WC)}); // 화소 하나가 b로, 다시 탈출각으로 얼마인가
+    float foot=a<0.?1.:abs(c-a)*${fl((core.NB - 1) * (1 - core.WC) / (3 * (core.BMAX - core.BC)))}/(sw*sw)*px/SO;
+    // 정반대 쪽 하늘은 렌즈가 원으로 길게 늘인다: 늘어난 만큼 매끈한 얼룩의 농담을 눅여 동심원 줄이 서지 않게 하고, 잔 먼지로 부순다. 물리값 아님
+    float arc=b*SO/RO/max(abs(sin(q)),1e-3),calm=1./(1.+arc*arc*.18);
+    vec3 t=pow(abs(dir),vec3(4.));t=max(t/(t.x+t.y+t.z)-.08,0.);t/=t.x+t.y+t.z; // 거의 안 보이는 면은 읽지 않는다
+    float lo=max(0.,log2(foot*512.)),n=mix(.5,dust(dir,t,.33,.37,lo).z,calm);
+    float n3=mix(.5,dust(dir,t,1.1,.13,lo).x,calm),n4=mix(.5,dust(dir,t,3.1,.41,lo).y,sqrt(calm)),n5=mix(.5,dust(dir,t,12.7,.77,lo).z,sqrt(calm));
+    // 은하 띠: 그림자가 별빛을 삼키는 것이 보이게 하는 장치. 주인공보다 조용해야 한다
+    float lat=dot(dir,normalize(vec3(.33,.86,-.38)))+.12*(n-.5)+.05*(n4-.5),band=exp(-lat*lat*26.),wide=exp(-lat*lat*5.);
+    float lane=smoothstep(.36,.66,n3*.45+n4*.25+n5*.25+n*.05+1.1*abs(lat)),grit=.45+1.1*n5;
+    float du=smoothstep(.42,.80,n);
+    vec3 sky=vec3(.0006,.0012,.0036)+vec3(.0006,.0014,.0036)*du*du+vec3(.0012,.0024,.0078)*wide*grit;
+    sky+=band*mix(.10,1.,lane)*grit*(vec3(.0062,.0074,.0135)+vec3(.0190,.0130,.0090)*n4*n4*lane);
+    sky+=sqrt(calm)*(vec3(1.,.93,.84)*star(dir,foot,46.,.30,0U)*1.1+vec3(1.,.90,.80)*(star(dir,foot,150.,.12+.60*band*lane,77U)*.60+star(dir,foot,330.,.05+.75*band*lane,191U)*.32)); // 정반대에 놓인 별 하나가 온전한 원으로 그려지지 않게 별도 함께 눅인다
+    // 그림자에 붙은 하늘의 상은 어느 쪽에서나 같은 밝기의 실테가 된다: 방향에 따라 스러지게 한다. 물리값 아님
+    float th=atan(e.y,dot(e,cross(uN,vec3(0.,1.,0.)))),near=1.-smoothstep(.10,.95,d);
+    sky*=mix(1.,.22*smoothstep(.35,1.,.5+.5*cos(th-.7))*smoothstep(.35,.75,textureLod(uNoise,vec2(th/(2.*PI),.3),2.).x),near);
+    col+=tr*sky*uSky;
+  }
+  if(uSun.w>0.)col=sun(col,e,b,d,cap);
+  if(uDirect>.5){float m=max(col.r,max(col.g,col.b));col=pow(col*mix(.45,1.5,smoothstep(.04,.3,m))/(1.+m),vec3(1./2.2));} // 단순 경로: 하늘은 눌러 두고 별은 제 빛깔로
+  o=vec4(col,first);
+}`);
+
+const progBright = program(FULL, `
+in vec2 uv; out vec4 o; uniform sampler2D uGas,uDust; uniform float uExpo;
+void main(){ // 가스 위에 입자층을 얹고 (불투명해질수록 평균색으로 수렴), 밝은 곳만 남긴다
+  vec4 g=textureLod(uGas,uv,0.),d=textureLod(uDust,uv,0.);
+  vec3 c=(g.rgb*exp(-d.a)+d.rgb/max(d.a,1e-5)*(1.-exp(-d.a)))*uExpo;
+  float l=max(c.r,max(c.g,c.b)),k=max(0.,l-.75);o=vec4(min(c*(k*k/(k+.6))/max(l,1e-4),vec3(12.)),1.);
+}`);
+const progDown = program(FULL, `
+in vec2 uv; out vec4 o; uniform sampler2D uT; uniform vec2 uPx;
+vec3 s(float x,float y){return textureLod(uT,uv+vec2(x,y)*uPx,0.).rgb;}
+void main(){o=vec4(s(0.,0.)*.25+(s(-1.,-1.)+s(1.,-1.)+s(-1.,1.)+s(1.,1.))*.125+(s(-2.,0.)+s(2.,0.)+s(0.,2.)+s(0.,-2.))*.0625,1.);}`);
+const progUp = program(FULL, `
+in vec2 uv; out vec4 o; uniform sampler2D uT; uniform vec2 uPx; uniform float uK;
+vec3 s(float x,float y){return textureLod(uT,uv+vec2(x,y)*uPx,0.).rgb;}
+void main(){o=vec4(uK*(s(0.,0.)*4.+(s(-1.,0.)+s(1.,0.)+s(0.,1.)+s(0.,-1.))*2.+s(-1.,-1.)+s(1.,-1.)+s(-1.,1.)+s(1.,1.))/16.,1.);}`);
+const progFinal = program(FULL, `
+in vec2 uv; out vec4 o; uniform sampler2D uGas,uDust,uBloom; uniform float uExpo,uFade,uAspect; uniform uint uFrame;
+${GLSL_HASH}
+vec3 scene(vec2 p){
+  vec4 g=textureLod(uGas,p,0.),d=textureLod(uDust,p,0.);
+  return g.rgb*exp(-d.a)+d.rgb/max(d.a,1e-5)*(1.-exp(-d.a));
+}
+vec3 aces(vec3 x){return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.);}
+void main(){
+  vec2 c=uv-.5,q=c*dot(c,c)*.0045;
+  vec3 a=vec3(scene(uv+q).r,scene(uv).g,scene(uv-q).b)*uExpo+textureLod(uBloom,uv,0.).rgb*.16;
+  vec2 e=c*vec2(mix(1.,uAspect,.35),1.);
+  a*=mix(1.,.42,smoothstep(.22,.95,length(e)*1.15))*uFade;
+  a=aces(a*.72);a=pow(a,vec3(1./2.2));
+  seed=hash(uint(gl_FragCoord.x)+uint(gl_FragCoord.y)*8192U)^hash(uFrame*7U+3U);
+  float n=rnd()+rnd()-1.;a+=n*(.0075+.016*sqrt(max(0.,a.g))*(1.-a.g));
+  o=vec4(a,1.);
+}`);
+
+// 이어 붙는 잡음 텍스처. 정수 격자 해시로 만든 5겹 값 잡음, 채널마다 다른 씨앗
+const noiseTex = (() => {
+  const n = 512, d = new Uint8Array(n * n * 4), h = (x, y, z) => { let v = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 1274126177); v = Math.imul(v ^ v >>> 13, 1274126177); return ((v ^ v >>> 16) >>> 0) / 4294967296; };
+  for (let ch = 0; ch < 3; ch++) {
+    const f = new Float32Array(n * n);
+    for (let o = 0; o < 5; o++) {
+      const c = 6 << o, amp = Math.pow(0.6, o), grid = new Float32Array(c * c);
+      for (let i = 0; i < c * c; i++) grid[i] = h(i % c, i / c | 0, o * 7 + ch * 101 + 1);
+      for (let y = 0; y < n; y++) {
+        const v = y * c / n, j = v | 0, fy = v - j, sy = fy * fy * fy * (fy * (6 * fy - 15) + 10), j0 = j * c, j1 = (j + 1) % c * c;
+        for (let x = 0; x < n; x++) {
+          const u = x * c / n, i = u | 0, fx = u - i, sx = fx * fx * fx * (fx * (6 * fx - 15) + 10), k = (i + 1) % c;
+          f[y * n + x] += amp * ((grid[j0 + i] * (1 - sx) + grid[j0 + k] * sx) * (1 - sy) + (grid[j1 + i] * (1 - sx) + grid[j1 + k] * sx) * sy);
+        }
+      }
+    }
+    const tot = (1 - Math.pow(0.6, 5)) / 0.4;
+    for (let i = 0; i < n * n; i++) d[i * 4 + ch] = clamp((f[i] / tot - 0.5) * 1.9 + 0.5, 0, 1) * 255;
+  }
+  // 알파: 이어 붙는 세포 무늬. 입자로 그리는 별 겉면의 쌀알 (식으로 그린 구와 같은 결)
+  const c = 24, seed = new Float32Array(c * c * 3);
+  for (let i = 0; i < c * c; i++) for (let k = 0; k < 3; k++) seed[i * 3 + k] = h(i % c, i / c | 0, 900 + k);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const u = (x + 0.5) * c / n, v = (y + 0.5) * c / n;
+    let a = 9, b = 9, id = 0;
+    for (let j = -1; j < 2; j++) for (let i = -1; i < 2; i++) {
+      const gx = (u | 0) + i, gy = (v | 0) + j, o = ((gy + c) % c * c + (gx + c) % c) * 3;
+      const q = Math.hypot(gx + 0.15 + 0.7 * seed[o] - u, gy + 0.15 + 0.7 * seed[o + 1] - v);
+      if (q < a) { b = a; a = q; id = seed[o + 2]; } else b = Math.min(b, q);
+    }
+    d[(y * n + x) * 4 + 3] = 255 * clamp(smoother(-0.1, 0.62, b - a) * (0.62 + 0.76 * id), 0, 1);
+  }
+  const x = texture([gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE], n, n, d);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  return x;
+})();
+
+// 입자 상 버퍼
+const image = (() => {
+  const b = gl.createBuffer(), vao = gl.createVertexArray(), tf = gl.createTransformFeedback();
+  gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, sim.N * 2 * 40, gl.DYNAMIC_COPY);
+  [[4, 0], [4, 16], [2, 32]].forEach(([n, o], i) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, n, gl.FLOAT, false, 40, o); gl.vertexAttribDivisor(i, 1); });
+  gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  return { b, vao, tf };
+})();
+
+const canvasLine = document.getElementById('line');
+const hdr = !!(canHalf && sim.grid); // 아니면 후처리 없이 화면에 바로 그리는 단순 경로
+const smooth = t => { for (const x of t.tex) { gl.bindTexture(gl.TEXTURE_2D, x); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR); } return t; };
+const drop = t => { for (const x of t.tex) gl.deleteTexture(x); gl.deleteFramebuffer(t.fb); };
+const flow = hdr ? smooth(target(F16, GP, GP, 1)) : null;
+let rt = null, fresh = true, lastFrame = -9, drawn = 0;
+
+function resize() {
+  const d = OPT.dpr || Math.min(2, devicePixelRatio || 1);
+  const w = Math.max(1, Math.round(innerWidth * d)), h = Math.max(1, Math.round(innerHeight * d));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  view.cw = w; view.ch = h; view.aspect = w / h;
+  const s = Math.min(1, Math.sqrt(2.6e6 / (w * h))) * view.scale;
+  view.w = Math.max(2, Math.round(w * s)); view.h = Math.max(2, Math.round(h * s));
+  if (!hdr) { view.w = w; view.h = h; return; }
+  if (rt && rt.gas.w === view.w && rt.gas.h === view.h) return;
+  if (rt) [rt.gas, rt.dust, ...rt.bloom].forEach(drop);
+  const bloom = [];
+  for (let i = 1; i <= 5; i++) bloom.push(smooth(target(F16, Math.max(1, view.w >> i), Math.max(1, view.h >> i), 1)));
+  rt = { gas: smooth(target(F16, view.w, view.h, 1)), dust: smooth(target(F16, view.w, view.h, 1)), bloom };
+  fresh = true;
+}
+const full = () => { gl.bindVertexArray(sim.empty); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+const into = t => { gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fb : null); gl.viewport(0, 0, t ? t.w : view.cw, t ? t.h : view.ch); };
+const eye = u => {
+  bind(0, lut.A, u.uA); bind(1, lut.B, u.uB); bind(2, lut.E, u.uE);
+  gl.uniform3fv(u.uN, cam.n); gl.uniform3fv(u.uR, cam.right); gl.uniform3fv(u.uU, cam.up);
+  gl.uniform4f(u.uCam, cam.tanH * view.aspect, cam.tanH, cam.sx, cam.shift);
+};
+// 별 중심의 1차 상: 화면 위치와 반지름 [px]
+function sunOnScreen() {
+  const a = starTan(), K = view.h / 2 / cam.tanH;
+  return [view.w / 2 + view.h / 2 * cam.sx + a.x * K, view.h / 2 * (1 + cam.shift) + a.y * K, P.R * 1.12 * K / P.ro * Math.min(1.6, a.mag)];
+}
+const LOD_K = 8.2;
+// 입자마다 렌즈된 상 둘을 계산해 image 버퍼에 담는다
+let stacked = 0; // 누적을 새로 시작한 뒤 그린 장 수
+// 노출: 첫 별은 조금 눌러 두고, 점화(44~50초)를 가장 밝은 순간으로 둔다. 그 뒤 다가갈수록 원반이 화면을 채우므로 천천히 조인다. 하늘은 함께 밝아지지 않는다. 물리값 아님
+const exposure = () => 0.80 + 0.20 * smoother(7, 17, sim.T) + 0.72 * smoother(39, 48.5, sim.T) - 0.72 * smoother(52, 65, sim.T) - 0.30 * smoother(61, 83, sim.T) - 0.22 * smoother(85, 135, sim.T);
+// 정적: 고리가 풀리자마자 별빛이 꺼지고(29~32초), 되돌아온 잔해가 부딪치며 다시 켜진다(38~46초). 물리값 아님
+const quiet = () => smoother(28.8, 32.4, sim.T) * (1 - smoother(38.5, 46.5, sim.T));
+function drawImages(dM, glow) {
+  const t = sim.t;
+  const { p, u } = progImage; gl.useProgram(p); eye(u);
+  gl.uniform4f(u.uStar, sim.star.x, sim.star.z, sim.star.m, sim.star.m / P.m);
+  gl.uniform2f(u.uRes, view.w, view.h); gl.uniform1f(u.uShut, dM * (hdr ? 1.15 : 5)); gl.uniform1f(u.uGlow, glow);
+  gl.uniform1f(u.uHush, quiet()); gl.uniform1f(u.uSkin, smoother(11.5, 15.5, sim.T) ** 3); // 거듭제곱: 두께가 아니라 덮는 정도가 고르게 는다
+  gl.uniform1f(u.uWeight, 1500 / sim.active); gl.uniform1f(u.uGrid, hdr ? 1 : 0); gl.uniform1f(u.uVeil, smoother(7.2, 9.8, t)); gl.uniform1f(u.uTime, t); gl.uniform1f(u.uPeel, 1 - smoother(6.3, 7.5, t)); gl.uniform1f(u.uCalm, 1 - smoother(7.5, 12, t)); gl.uniform1f(u.uTide, smoother(3.2, 5.2, t)); bind(5, hdr ? rt.dust.tex[0] : null, u.uDust); gl.uniform1f(u.uSeen, hdr && !fresh && sim.frames - lastFrame <= 3 ? 236000 / sim.active : 0); lastFrame = sim.frames; gl.uniform1f(u.uLod, LOD_K * view.w * view.h / sim.active); gl.uniform1f(u.uFlare, smoother(4, 5.5, t) * (1 - smoother(5.5, 6.9, t))); gl.uniform1f(u.uPress, smoother(3.4, 4.5, t) * (1 - smoother(5.9, 6.6, t))); gl.uniform1f(u.uFar, 7 + 11 * smoother(5.2, 6.6, t) + 82 * smoother(6.8, 9.5, t)); gl.uniform1f(u.uWide, 70 - 63 * smoother(6.5, 12, t)); bind(3, hdr ? sim.grid.tex[0] : null, u.uG0); bind(4, noiseTex, u.uNoise); gl.uniform1f(u.uFine, hdr ? Math.pow(262144 / Math.max(65536, sim.active), 0.2) : 1.6);
+  gl.bindVertexArray(sim.vao); gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, image.tf);
+  gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, image.b);
+  gl.enable(gl.RASTERIZER_DISCARD); gl.beginTransformFeedback(gl.POINTS);
+  gl.drawArraysInstanced(gl.POINTS, 0, sim.active, 2);
+  gl.endTransformFeedback(); gl.disable(gl.RASTERIZER_DISCARD);
+  gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null); gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+}
+function render() {
+  const t = sim.t, dM = clamp(rate(Math.max(0, t - STEP)) * STEP, 0.2, 4); // 노출은 늘 이야기 시각의 1/60초: 느린 기기에서도, 화면 시계를 늦춰도 획의 길이가 같다
+  drawn++;
+  const glow = 0.95 * (1 - 0.62 * smoother(6.9, 8.3, t) - 0.38 * smoother(8.3, 11, t)); // 갓 찢긴 별 물질이 식어 가는 여열. 물리값 아님: 색에만 더하고 q는 건드리지 않는다
+  gl.disable(gl.BLEND);
+  drawImages(dM, glow);
+  // 2. 그림용 격자
+  if (hdr) {
+    into(flow); gl.useProgram(progFlow.p); bind(0, sim.grid.tex[0], progFlow.u.uG0); bind(1, sim.grid.tex[1], progFlow.u.uG1); full();
+  }
+  // 3. 배경과 가스층
+  {
+    into(hdr ? rt.gas : null); const { p, u } = progGas; gl.useProgram(p); eye(u);
+    bind(3, hdr ? flow.tex[0] : null, u.uD); bind(4, noiseTex, u.uNoise);
+    gl.uniform2f(u.uRes, view.w, view.h); gl.uniform1f(u.uGas, hdr ? smoother(6, 9, t) : 0); gl.uniform1f(u.uM, sim.M); gl.uniform1f(u.uDirect, hdr ? 0 : 1); gl.uniform1f(u.uGlow, glow);
+    gl.uniform1f(u.uVeil, smoother(7.2, 9.8, t)); gl.uniform1f(u.uCor, 1 - smoother(11, 17, sim.T)); gl.uniform1f(u.uTime, t); gl.uniform1f(u.uBoil, sim.T); gl.uniform1f(u.uSky, 0.85 / Math.max(1, exposure()));
+    gl.uniform4f(u.uSun, ...sunOnScreen(), 1 - smoother(15, 17.5, sim.T)); gl.uniform3f(u.uStarAt, sim.star.x, sim.star.z, core.gFactor([sim.star.x, 0, sim.star.z], [sim.star.vx, 0, sim.star.vz], cam.n)); gl.uniform1f(u.uHush, quiet());
+    full();
+  }
+  // 4. 입자 획. 이전 프레임을 조금 남겨 획이 궤도를 따라 이어진다. 한 프레임에 나아가는 이야기가 짧을수록 그만큼 오래 남긴다
+  if (fresh) stacked = 0;
+  const keep = Math.min(stacked / ++stacked, Math.pow(0.25 + 0.55 * smoother(3.5, 9, t), pace(sim.T) / rate(t))); // 새로 시작한 뒤에는 그동안 그린 장들의 평균으로 채운다: 창 크기나 품질이 바뀌어도 알갱이가 오래 남지 않는다
+  fresh = false;
+  gl.enable(gl.BLEND);
+  if (hdr) {
+    into(rt.dust);
+    if (keep) { gl.useProgram(progDown.p); gl.blendColor(0, 0, 0, keep); gl.blendFunc(gl.ZERO, gl.CONSTANT_ALPHA); bind(0, rt.gas.tex[0], progDown.u.uT); full(); }
+    else { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+    gl.blendFunc(gl.ONE, gl.ONE);
+  } else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  {
+    const { p, u } = progStroke; gl.useProgram(p); bind(0, hdr ? rt.gas.tex[0] : null, u.uGas);
+    gl.uniform2f(u.uRes, view.w, view.h); gl.uniform1f(u.uK, 1 - keep || 1); gl.uniform1f(u.uDirect, hdr ? 0 : 1);
+    if (!hdr) gl.uniform1f(u.uK, 1);
+    gl.bindVertexArray(image.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, sim.active * 2);
+  }
+  gl.disable(gl.BLEND);
+  const fade = smoother(0, 3.5, sim.T);
+  if (hdr) {
+    // 5. 블룸
+    const layers = u => { bind(0, rt.gas.tex[0], u.uGas); bind(1, rt.dust.tex[0], u.uDust); gl.uniform1f(u.uExpo, EXPO * exposure()); };
+    into(rt.bloom[0]); gl.useProgram(progBright.p); layers(progBright.u); full();
+    gl.useProgram(progDown.p);
+    for (let i = 1; i < 5; i++) { const s = rt.bloom[i - 1]; into(rt.bloom[i]); bind(0, s.tex[0], progDown.u.uT); gl.uniform2f(progDown.u.uPx, 1 / s.w, 1 / s.h); full(); }
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.useProgram(progUp.p);
+    for (let i = 4; i > 0; i--) { const s = rt.bloom[i]; into(rt.bloom[i - 1]); bind(0, s.tex[0], progUp.u.uT); gl.uniform2f(progUp.u.uPx, 1 / s.w, 1 / s.h); gl.uniform1f(progUp.u.uK, 0.85); full(); }
+    gl.disable(gl.BLEND);
+    // 6. 마무리
+    into(null); const { p, u } = progFinal; gl.useProgram(p); layers(u); bind(2, rt.bloom[0].tex[0], u.uBloom);
+    gl.uniform1f(u.uFade, fade); gl.uniform1f(u.uAspect, view.aspect); gl.uniform1ui(u.uFrame, drawn); full();
+  }
+  gl.bindVertexArray(null);
+  canvas.style.opacity = hdr ? '' : fade;
+  const s = smoother(53, 58, sim.T);
+  canvasLine.style.opacity = 0.85 * s; canvasLine.style.transform = `translateY(${(10 * (1 - s)).toFixed(2)}px)`;
+}
+
+// 느리면 해상도 → 입자 수 순으로 한 단계씩 낮춘다. 밝기는 px²·입자 수로 정규화되어 그대로다.
+const quality = {
+  tiers: [[1, 1], [0.82, 1], [0.66, 1], [0.52, 1], [0.52, 0.5], [0.52, 0.25]], tier: 0, avg: 0, time: 0, first: 0, done: false, stall: false,
+  limit: 21, // 이보다 느리면 낮춘다 [ms]. 재생을 시작할 때 화면 주기에 맞춘다
+  // 입자 수는 줄이기만 한다. 쉬는 입자는 그 시각에 멈춰 있어서, 다시 쓰면 옛 위치의 물질이 한꺼번에 나타난다
+  set(i) { this.tier = i; view.scale = this.tiers[i][0]; sim.active = Math.min(sim.active, Math.max(1, Math.round(sim.N * this.tiers[i][1]))); this.avg = 0; this.time = 0; resize(); },
+  feed(ms) {
+    if (this.done) return;
+    const once = ms > 250 && !this.stall; this.stall = ms > 250;
+    if (once) return; // 탭 전환 같은 한 번의 멈춤은 세지 않는다. 이어지면 정말 느린 것이다
+    this.time += ms; if (this.time < 500) return; // 바꾼 직후의 덜컥임은 버린다
+    this.avg = this.avg ? this.avg + (ms - this.avg) * 0.05 : ms;
+    if (this.time < 1800 || this.avg < this.limit) return;
+    if (this.tier === 0) this.first = this.avg;
+    if (this.tier + 1 < this.tiers.length) this.set(Math.min(this.tiers.length - 1, this.tier + (this.avg > this.limit + 19 ? 2 : 1))); // 많이 느리면 두 단계를 한 번에
+    else { this.done = true; if (this.avg > this.first * 0.93) this.set(0); } // 낮춰도 그대로면 그리는 양 탓이 아니다: 해상도만 되돌린다
+  },
+};
+
+// ─────────────────────────────────────────────────────────── 시간
+function tick() { cameraAt(sim.T); cursorStep(STEP); sim.advance(); }
+resize(); cameraAt(0);
+addEventListener('resize', () => { resize(); if (window.__frozen) { cameraAt(sim.T); render(); } });
+
+// 목표 프레임까지 그리지 않고 돌린다. GPU 줄이 밀리지 않게 묶음마다 기다리고 화면에 양보한다.
+// draw=그릴 마지막 프레임 수: 정지 화면에도 누적이 쌓인 상태로 보이게 한다.
+async function runTo(frames, before, draw = 0) {
+  let batch = 4;
+  const px = new Uint8Array(4);
+  while (sim.frames < frames) {
+    const t0 = performance.now();
+    for (let i = 0; i < batch && sim.frames < frames; i++) { if (before) before(); tick(); if (sim.frames > frames - draw) render(); }
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const ms = performance.now() - t0;
+    batch = clamp(Math.round(batch * clamp(60 / ms, 0.5, 2)), 1, 120);
+    await new Promise(r => setTimeout(r));
+  }
+}
+const WARM = 30;
+async function stir(seconds, draw = 0) {
+  const f0 = sim.frames;
+  cursor.trail = [];
+  cursorPlace(...stirAt(0), true);
+  await runTo(f0 + Math.round(seconds * 60), () => cursorPlace(...stirAt((sim.frames - f0) * STEP), false), draw);
+}
+
+if (OPT.mx !== null && OPT.my !== null) cursorPlace(OPT.mx, OPT.my, true);
+
+if (OPT.t !== null) {
+  (async () => {
+    await runTo(Math.round(OPT.t * 60), null, OPT.stir > 0 ? 0 : WARM);
+    if (OPT.stir > 0) await stir(OPT.stir, WARM);
+    if (!sim.frames) render();
+    window.__frozen = true;
+  })().catch(e => console.error(e));
+} else {
+  if (OPT.mx === null || OPT.my === null) {
+    const put = (e, fresh) => cursorPlace(e.clientX / innerWidth, e.clientY / innerHeight, fresh);
+    const off = () => { cursor.on = false; };
+    addEventListener('pointerdown', e => { if (e.isPrimary) put(e, !cursor.on); });
+    addEventListener('pointermove', e => { if (e.isPrimary) put(e, !cursor.on); });
+    addEventListener('pointerup', e => { if (e.isPrimary && e.pointerType !== 'mouse') off(); });
+    addEventListener('pointercancel', off);
+    document.documentElement.addEventListener('pointerleave', off);
+    addEventListener('blur', off);
+  }
+  let last = 0, acc = 0;
+  const beat = []; // 아직 아무것도 그리지 않은 첫 프레임 간격들. 원래 30Hz로 도는 화면을 느린 기기로 착각하지 않으려고 잰다
+  document.addEventListener('visibilitychange', () => { last = 0; });
+  const frame = now => {
+    requestAnimationFrame(frame);
+    if (document.hidden) { last = 0; return; }
+    try {
+      const ms = last ? now - last : 0;
+      if (beat.length < 12) {
+        last = now; if (ms) beat.push(ms);
+        if (beat.length === 12) quality.limit = clamp(1.3 * beat.sort((a, b) => a - b)[2], 21, 44);
+        return;
+      }
+      acc += last ? ms / 1000 : STEP;
+      last = now;
+      if (ms) quality.feed(ms);
+      let k = 0;
+      // 화면 주기가 60Hz에서 조금 흔들려도 0걸음/2걸음이 번갈아 나오지 않게 여유를 둔다
+      while (acc > STEP * 0.75 && k < 3) { tick(); acc -= STEP; k++; }
+      if (k === 3) acc = 0;
+      if (k) render();
+    } catch (e) { console.error(e); }
+  };
+  requestAnimationFrame(frame);
+}
+
+// ─────────────────────────────────────────────────────────── 시험용
+if (OPT.debug) {
+  window.__tidal = {
+    core, P, sim, cursor, cam, rate, pace,
+    runTo: (T, draw = 0) => { fresh = true; return runTo(Math.round(T * 60), null, draw); },
+    stir, render, screenToPlane,
+    readParticles: () => sim.read(), writeParticles: d => sim.write(d),
+    // 측지선만 count 서브스텝
+    async pure(count, dt) {
+      const px = new Uint8Array(4);
+      for (let i = 0; i < count; i++) { sim.substep(dt, { pure: true }); if (i % 500 === 499) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); await new Promise(r => setTimeout(r)); } }
+    },
+    // 입자 하나를 p에 놓았을 때 셰이더가 정한 상의 화면 위치 [px]
+    imageAt(p, im) {
+      const d = new Float32Array(sim.N * 8).fill(-1); d.set([...p, 0, 0, 0, 0, 1000]); sim.write(d);
+      const keep = sim.active, o = new Float32Array(20); sim.active = 1; drawImages(1, 0); sim.active = keep;
+      gl.bindBuffer(gl.ARRAY_BUFFER, image.b); gl.getBufferSubData(gl.ARRAY_BUFFER, 0, o); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      return [o[im * 10], o[im * 10 + 1]];
+    },
+    // 지금 그려진 획 전부: 상마다 (x, y, 이동 x, y [px], 색 셋, 광학 두께, 굵기 [px], 원반 뒤)
+    strokes() {
+      const o = new Float32Array(sim.active * 20);
+      gl.bindBuffer(gl.ARRAY_BUFFER, image.b); gl.getBufferSubData(gl.ARRAY_BUFFER, 0, o); gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      return o;
+    },
+    gFactor: core.gFactor, peri, cameraAt, view, quality, resize, sunOnScreen,
+    // 빨리감기를 되풀이하지 않고 셰이더만 바꿔 다시 그려 보기 위한 저장·복원
+    save: () => ({ frames: sim.frames, t: sim.t, step: sim.step, M: sim.M, star: { ...sim.star }, cursor: JSON.parse(JSON.stringify(cursor)), data: sim.read() }),
+    async load(k, draw = WARM) {
+      sim.write(k.data); sim.frames = k.frames; sim.T = k.frames * STEP; sim.t = k.t; sim.step = k.step; sim.M = k.M; Object.assign(sim.star, k.star); Object.assign(cursor, k.cursor); fresh = true;
+      await runTo(k.frames + draw, null, draw);
+    },
+    state() {
+      const d = sim.read(), rs = [];
+      for (let i = 0; i < d.length; i += 8) if (d[i + 7] >= 0) rs.push(Math.hypot(d[i], d[i + 1], d[i + 2]));
+      rs.sort((a, b) => a - b);
+      const pc = p => rs.length ? rs[Math.floor(p * (rs.length - 1))] : null;
+      const s = sim.star;
+      return {
+        T: sim.T, t: sim.t, M: sim.M, star: [s.x, 0, s.z], starR: Math.hypot(s.x, s.z), starMin: s.rMin, m: s.m,
+        total: sim.active, alive: rs.length, r10: pc(0.1), r50: pc(0.5), r90: pc(0.9),
+        cursor: { mass: cursor.m, pos: cursor.p.slice(), speed: cursor.speed },
+        grid: !!sim.grid, grid32: canBlend32,
+      };
+    },
+  };
+}
+})();
+</script>
+</body>
+</html>
