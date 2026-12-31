@@ -4,6 +4,7 @@
     "en": "A star strays too close to a black hole. It is torn apart, goes dark, and what is left of it catches fire again. Move your hand and the matter follows.",
     "line": "its last light is still falling",
     "scrub": [20, 29.5],
+    "watch": 5,
     "capture": {
       "query": "n=131072",
       "seconds": 52,

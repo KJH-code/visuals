@@ -32,7 +32,7 @@ export function toData(w, p) {
     ko: w.note.ko || '', en: w.note.en || '', medium: medium(w),
     src: `_/works/${encodeURIComponent(w.file)}${w.note.query ? '?' + w.note.query : ''}`,
     clip: p && `_/previews/${w.id}.mp4${v}`, poster: p && `_/previews/${w.id}.jpg${v}`,
-    seconds: p?.seconds || 0, loop: p?.loop || 0, scrub: w.note.scrub ?? null,
+    seconds: p?.seconds || 0, loop: p?.loop || 0, scrub: w.note.scrub ?? null, watch: w.note.watch ?? null,
   };
 }
 

@@ -112,7 +112,7 @@ function measure() {
   const a = panels[0].s, r = { x: panels[0].el.offsetLeft, y: track.offsetTop, w: a.offsetWidth, h: a.offsetHeight };
   const dist = Math.max(0, track.scrollWidth - W);
   // 대표작: 화면을 채운 채 영상이 감기는 구간(watch) → 작아지는 구간(shrink) → 옆으로 지나가는 구간(dist)
-  const hold = H * .06, watch = heroClip ? H * 2.2 : 0, shrink = H * 1.15, rest = H * .3;
+  const hold = H * .06, watch = heroClip ? H * (first.watch || 2.2) : 0, shrink = H * 1.15, rest = H * .3;
   reel.style.height = `${H + hold + watch + shrink + dist + rest}px`;
   // 큰 제목: 화면 폭을 꽉 채우는 배율
   name.style.transform = 'none';
@@ -146,7 +146,7 @@ function render(force) {
   track.style.pointerEvents = p > .9 ? '' : 'none';
 
   // 제목: 화면 폭 가득 → 위 띠의 이름 자리. 영상이 감기는 동안 먼저 물러나서 작품을 가리지 않는다
-  const nk = ease(G.watch ? (w - .14) / .4 : p / .72), ns = mix(G.big, 1, nk);
+  const nk = ease(G.watch ? (run / G.H - .308) / .88 : p / .72), ns = mix(G.big, 1, nk);
   name.style.transform = nk < 1 ? `translate(0,${mix(G.H * .015 + 60 - G.ny, 0, nk)}px) scale(${ns})` : 'none';
   name.style.pointerEvents = nk < 1 ? 'none' : '';      // 큰 제목이 작품을 가리키는 손을 막지 않게
 
