@@ -164,7 +164,7 @@ function render(force) {
     }
     if (seekTo !== null && !heroClip.seeking && Math.abs(heroClip.currentTime - seekTo) > .03) heroClip.currentTime = seekTo;
   }
-  live?.setPaused(viewerOpen || document.hidden || !inReel || (heroClip ? run > 160 : p >= 1 && x < -G.r.w - G.r.x));
+  live?.setPaused((viewerOpen && !current?.shared) || document.hidden || !inReel || (heroClip ? run > 160 : p >= 1 && x < -G.r.w - G.r.x));
 
   // 옆으로 지나가는 작품들: 화면에 들어오면 재생, 그림은 칸보다 조금 느리게
   for (let i = 1; i < panels.length; i++) {
