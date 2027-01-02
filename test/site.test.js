@@ -87,3 +87,9 @@ test('작품을 지우고 설명이 남아 있어도 멈추지 않고 이름만 
   assert.deepEqual(works.map(w => w.id), ['p']);
   assert.deepEqual(strayNotes(readNotes(path.join(dir, 'notes.json')), works), ['gone']);
 });
+
+test('재료 표시는 notes.json 에 적으면 그대로 나온다 (커서를 쓰는 코드가 있어도 "손에 반응"이 붙지 않는다)', () => {
+  const dir = folder({ 'film.html': page('Film', `<script>c.getContext('webgl2');addEventListener('pointermove',f)</script>`), 'notes.json': '{"film":{"medium":"Blender, WebGL"}}' });
+  const [w] = listWorks({ dir, added: () => 1 }).map(w => toData(w, null));
+  assert.deepEqual(w.medium, { ko: 'Blender, WebGL', en: 'Blender, WebGL' });
+});

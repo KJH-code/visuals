@@ -22,6 +22,7 @@ export function rows(n) {
 }
 
 export function medium(w) {
+  if (w.note?.medium) return { ko: w.note.medium, en: w.note.medium };      // 코드만 보고는 모르는 것 (미리 찍은 영상 등)
   return { ko: w.reactive ? `${w.medium}, 손에 반응` : w.medium, en: w.reactive ? `${w.medium}, responds to touch` : w.medium };
 }
 
@@ -81,6 +82,8 @@ export function build({ out = path.join(ROOT, 'dist'), repo = process.env.GITHUB
   const works = list.map(w => toData(w, readPreview(w.id)));
 
   fs.mkdirSync(path.join(under, 'works')); for (const w of list) fs.copyFileSync(path.join(WORKS, w.file), path.join(under, 'works', w.file));
+  // 작품과 이름이 같은 폴더가 있으면 같이 올린다 (큰 영상이나 음악은 HTML 안에 넣으면 다 받을 때까지 아무것도 안 보인다)
+  for (const w of list) { const d = path.join(WORKS, w.base); if (fs.existsSync(d)) fs.cpSync(d, path.join(under, 'works', w.base), { recursive: true }); }
   fs.mkdirSync(path.join(under, 'previews'));
   for (const w of works) if (w.clip) for (const e of ['mp4', 'jpg']) fs.copyFileSync(path.join(PREVIEWS, `${w.id}.${e}`), path.join(under, 'previews', `${w.id}.${e}`));
   const css = fs.readFileSync(path.join(ROOT, 'site/site.css')), js = fs.readFileSync(path.join(ROOT, 'site/app.js'));

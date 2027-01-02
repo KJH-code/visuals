@@ -1,4 +1,19 @@
 {
+  "ouroboros": {
+    "ko": "금빛 뱀 한 마리가 어둠 속을 천천히 지나다 제 꼬리를 만난다. 뱀은 미리 만든 영상이고, 일식부터는 브라우저가 직접 그린다. 소리를 켜고 보는 작품.",
+    "en": "A golden snake moves slowly through the dark until it meets its own tail. The snake is a rendered film; from the eclipse on, your browser draws it live. Best with sound.",
+    "line": "Eternity feeds on itself.",
+    "medium": "Blender, WebGL",
+    "scrub": [24, 46.5],
+    "watch": 7.5,
+    "capture": {
+      "seconds": 50,
+      "clicks": [],
+      "sweep": null,
+      "poster": 48.5,
+      "loop": 7.4
+    }
+  },
   "tidal": {
     "ko": "별 하나가 블랙홀에 너무 가까이 다가간다. 찢기고, 꺼지고, 그 잔해가 다시 타오른다. 손을 움직이면 물질이 끌려온다.",
     "en": "A star strays too close to a black hole. It is torn apart, goes dark, and what is left of it catches fire again. Move your hand and the matter follows.",
